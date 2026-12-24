@@ -130,6 +130,19 @@ Decided 2026-06-04 (fork PRs #1/#2); details in `CHANGELOG.md` v0.6.8 and
    very byte this contract keeps off the PTY. The label is "Paste", not "Ctrl+V", precisely
    so it does not invite that "simplification". `test_mobile_keyboard.mjs` asserts no key on
    the bar can emit `0x16`.
+   **iOS clipboard activation:** the Paste action alone uses a trusted semantic click,
+   not touch pointerdown (which is not a transient-activation-triggering event).
+   Call readText directly within the event, without immediate xterm refocus or a
+   Permissions API gate. The fallback dialog uses user-initiated native field paste
+   and explicit confirmation. All asynchronous and manual paste paths must validate
+   terminal generation/identity and the original live WebSocket before invoking
+   xterm paste; clear pending operations and buffers on disconnect/switch/close.
+   Bound reads with a 12-second deadline; when it expires invalidate automatic
+   settlement (even if a manual fallback is still open). Do not let a late
+   clipboard read overwrite or bypass an explicit manual paste. Right-click
+   failures use toast feedback, not a modal; keybar failures offer manual paste.
+   Never log clipboard or raw PTY payloads. Real device testing is required to validate
+   native WebKit activation/callouts; mocked event tests cannot establish that.
 2. **Right-click copy-or-paste** — gesture semantics: right-click WITH a selection
    completes a copy (never pastes); right-click with NO selection pastes via
    `navigator.clipboard.readText()`. Selection is sampled in a capture-phase

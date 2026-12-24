@@ -167,16 +167,13 @@
     return false;
   }
 
-  // Paste the BROWSER clipboard. Never emits a control byte — see the note on
-  // CTRL_KEYS and frontend contract #1. Runs inside the key's pointerdown, which
-  // is the user gesture iOS requires before it will grant a clipboard read.
-  function pasteFromClipboard() {
+  // Paste is a browser clipboard action, not a terminal control byte. Keep
+  // the current focus until the clipboard operation completes: focusing xterm
+  // can summon the native keyboard while iOS is showing its Paste callout.
+  function pasteFromClipboard(event) {
     var paste = getPasteFromClipboard();
     if (!paste) return false;
-    var started = false;
-    try { started = paste() !== false; } catch (_) { return false; }
-    focusTerminal();
-    return started;
+    try { return paste(event) !== false; } catch (_) { return false; }
   }
 
   function controlSequence(key) {
@@ -208,11 +205,11 @@
     scheduleViewportFit();
   }
 
-  function activateKey(definition) {
+  function activateKey(definition, event) {
     if (!definition) return false;
     if (definition.action === 'ctrl') { setMode('ctrl'); return true; }
     if (definition.action === 'normal') { setMode('normal'); return true; }
-    if (definition.action === 'paste') return pasteFromClipboard();
+    if (definition.action === 'paste') return pasteFromClipboard(event);
 
     var sequence = definition.sequence;
     if (definition.control) sequence = controlSequence(definition.control);
@@ -228,6 +225,37 @@
     button.textContent = definition.label;
     button.setAttribute('aria-label', definition.aria || definition.label);
     button.setAttribute('title', definition.aria || definition.label);
+
+    // Paste alone requires a transient-activation-eligible event. Touch
+    // pointerdown is not one; a trusted semantic click works for touch, mouse
+    // and keyboard/assistive technology and avoids duplicate pointer/key reads.
+    if (definition.action === 'paste') {
+      var origin = null;
+      var cancelled = false;
+      function checkMovement(event) {
+        if (origin && event.pointerId === origin.id &&
+            Math.hypot(event.clientX - origin.x, event.clientY - origin.y) > 8) {
+          cancelled = true;
+        }
+      }
+      button.addEventListener('pointerdown', function (event) {
+        cancelled = false;
+        origin = { id: event.pointerId, x: event.clientX, y: event.clientY };
+        // Preserve terminal focus for a mouse click; do not suppress native
+        // touch scrolling or rely on pointerdown for activation.
+        if (event.pointerType === 'mouse') event.preventDefault();
+      });
+      button.addEventListener('pointermove', checkMovement);
+      button.addEventListener('pointerup', checkMovement);
+      button.addEventListener('pointercancel', function () { cancelled = true; });
+      button.addEventListener('click', function (event) {
+        var skip = (cancelled && event.detail !== 0) || event.isTrusted === false;
+        cancelled = false;
+        origin = null;
+        if (!skip) activateKey(definition, event);
+      });
+      return button;
+    }
 
     button.addEventListener('pointerdown', function (event) {
       event.preventDefault();
@@ -471,6 +499,7 @@
     controlSequence: controlSequence,
     arrowSequence: arrowSequence,
     activateKey: activateKey,
+    makeButton: makeButton,
     normalKeys: function () { return NORMAL_KEYS.slice(); },
     ctrlKeys: function () { return CTRL_KEYS.slice(); },
     resizeForVisualViewport: resizeForVisualViewport,

@@ -54,6 +54,7 @@ function endTerminalSession(message) {
   }
   _currentSession = null;
   _terminalGeneration++;  // pending reconnects from this terminal must not resurrect it
+  _clearClipboardAttempt();
   _reconnectAttempts = 0;
   if (_ws) {
     try { _ws.close(); } catch (_) {}
@@ -147,19 +148,240 @@ function _encodePayload(typeChar, str) {
 //   swallow it as raw 0x16 — see attachCustomKeyEventHandler in openTerminal)
 // Right-click: reads the browser clipboard via _pasteFromClipboard below
 
-// Paste the BROWSER clipboard into the terminal via the async clipboard API.
-// Used only where no native paste event exists (right-click). _term.paste()
-// routes through xterm's bracketed-paste support so multi-line pastes arrive
-// as one paste event. Returns true if the async clipboard API is available.
-function _pasteFromClipboard() {
-  if (_diagOn()) console.log('[seldebug] _pasteFromClipboard() called', new Error().stack.split('\n')[2]);
-  if (!(navigator.clipboard && navigator.clipboard.readText)) return false;
-  navigator.clipboard.readText().then(function(text) {
-    if (_diagOn()) console.log('[seldebug] clipboard.readText resolved → _term.paste len=' + (text ? text.length : 0));
-    if (text && _term) _term.paste(text);
-  }).catch(function() {
-    // Permission denied or empty clipboard — nothing to paste
+// One explicit clipboard operation at a time, tied to the terminal and
+// connection on which the user initiated it. A session switch, close, or
+// reconnect must never redirect an approved clipboard read into another PTY.
+let _clipboardAttempt = null;
+// WebKit (or a browser permission prompt) can leave the read pending. Do not
+// hold the Paste action indefinitely; this is an application deadline, not a
+// cancellation of the browser promise.
+const CLIPBOARD_READ_TIMEOUT_MS = 12000;
+
+function _stopClipboardReadTimer(attempt) {
+  if (attempt && attempt.readTimer !== null) {
+    clearTimeout(attempt.readTimer);
+    attempt.readTimer = null;
+  }
+}
+
+function _clipboardNotify(message) {
+  if (typeof showToast === 'function') showToast(message);
+}
+
+function _clipboardDialog() {
+  return document.getElementById('clipboard-paste-dialog');
+}
+
+function _clearClipboardAttempt() {
+  _stopClipboardReadTimer(_clipboardAttempt);
+  _clipboardAttempt = null;
+  var input = document.getElementById('clipboard-paste-input');
+  if (input) input.value = '';
+  var dialog = _clipboardDialog();
+  if (dialog && dialog.open) dialog.close();
+}
+
+function _clipboardTargetCurrent(attempt) {
+  return attempt === _clipboardAttempt && attempt.generation === _terminalGeneration &&
+    attempt.term === _term && attempt.socket === _ws && _currentSession !== null &&
+    _ws && _ws.readyState === WebSocket.OPEN;
+}
+
+function _clipboardDiagnostics(event) {
+  var script = document.querySelector('script[src^="/terminal.js"]');
+  var version = script && /[?&]v=([^&]+)/.exec(script.getAttribute('src') || '');
+  return {
+    version: version ? version[1] : 'unknown',
+    protocol: location.protocol,
+    secureContext: window.isSecureContext,
+    readTextAvailable: typeof navigator.clipboard?.readText === 'function',
+    focused: typeof document.hasFocus === 'function' ? document.hasFocus() : null,
+    standalone: navigator.standalone === true ||
+      (typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches),
+    event: event?.type || 'contextmenu',
+    pointerType: event?.pointerType || null,
+    trusted: event?.isTrusted ?? null,
+    userActivation: navigator.userActivation?.isActive ?? null,
+  };
+}
+
+function _clipboardUnavailable(message) {
+  _clearClipboardAttempt();
+  _clipboardNotify(message);
+}
+
+function _clipboardInsert(attempt, text) {
+  if (!_clipboardTargetCurrent(attempt)) {
+    if (_clipboardAttempt === attempt) _clipboardUnavailable('Terminal connection changed. Paste again in the intended session.');
+    return false;
+  }
+  if (!text) {
+    _clipboardUnavailable('The clipboard contains no readable text.');
+    return false;
+  }
+  try {
+    // xterm handles bracketed paste; never synthesize Ctrl+V or send raw input.
+    attempt.term.paste(text);
+  } catch (_) {
+    _clipboardUnavailable('Could not paste into the terminal. Please try again.');
+    return false;
+  }
+  _clearClipboardAttempt();
+  _clipboardNotify('Pasted into terminal.');
+  return true;
+}
+
+function _clipboardFallback(attempt, outcome, message) {
+  if (!_clipboardTargetCurrent(attempt)) {
+    if (_clipboardAttempt === attempt) _clipboardUnavailable('Terminal connection changed. Paste again in the intended session.');
+    return;
+  }
+  _stopClipboardReadTimer(attempt);
+  // Keep desktop right-click a lightweight action, not an unexpected modal.
+  // The keybar offers the editable-field fallback. In all cases free the
+  // pending API read, so a later explicit gesture can start a fresh attempt.
+  if (!attempt.allowManual) {
+    _clipboardUnavailable(message + ' Use native Paste or right-click to retry.');
+    return;
+  }
+  var dialog = _clipboardDialog();
+  var input = document.getElementById('clipboard-paste-input');
+  var status = document.getElementById('clipboard-paste-message');
+  var diagnostics = document.getElementById('clipboard-paste-diagnostics');
+  if (!dialog || !input || !status || !diagnostics ||
+      typeof dialog.showModal !== 'function') {
+    _clipboardUnavailable(message);
+    return;
+  }
+  attempt.manual = true;
+  input.value = '';
+  status.textContent = message + ' Paste manually below or cancel and retry.';
+  diagnostics.textContent = JSON.stringify({ ...attempt.diagnostics, outcome: outcome }, null, 2);
+  try {
+    dialog.showModal();
+  } catch (_) {
+    _clipboardUnavailable(message);
+  }
+}
+
+// The native editable-field paste event inserts into the textarea as usual.
+// Only the explicit confirmation routes that text to the original terminal.
+(function initClipboardFallback() {
+  var dialog = _clipboardDialog();
+  if (!dialog) return;
+  var input = document.getElementById('clipboard-paste-input');
+  var confirm = document.getElementById('clipboard-paste-confirm');
+  var cancel = document.getElementById('clipboard-paste-cancel');
+  // Modal keystrokes belong to the field/dialog, not app.js's global Escape
+  // (close session) or comma (settings) shortcut. Keep native defaults.
+  dialog.addEventListener('keydown', function (event) { event.stopPropagation(); });
+  confirm.addEventListener('click', function () {
+    if (!_clipboardAttempt || !_clipboardAttempt.manual) return;
+    if (!_clipboardTargetCurrent(_clipboardAttempt)) {
+      _clipboardUnavailable('Terminal connection changed. Paste again in the intended session.');
+      return;
+    }
+    if (!input.value) {
+      document.getElementById('clipboard-paste-message').textContent = 'Paste text into the field first.';
+      return;
+    }
+    _clipboardInsert(_clipboardAttempt, input.value);
   });
+  cancel.addEventListener('click', _clearClipboardAttempt);
+  dialog.addEventListener('cancel', function (event) {
+    event.preventDefault();
+    _clearClipboardAttempt();
+  });
+  // Guard against a delayed close event after a new dialog was opened.
+  dialog.addEventListener('close', function () {
+    if (!dialog.open && _clipboardAttempt?.manual) _clearClipboardAttempt();
+  });
+})();
+
+function _clipboardReadTimedOut(attempt) {
+  if (_clipboardAttempt !== attempt || attempt.manual) return;
+  _clipboardFallback(attempt, 'timeout', 'Clipboard read timed out.');
+}
+
+function _clipboardDeadlinePassed(attempt) {
+  return attempt.readDeadline !== null && Date.now() >= attempt.readDeadline;
+}
+
+// Called directly inside the user's gesture (no await or timer before read).
+// Return true only when an operation started; success is reported separately.
+function _pasteFromClipboard(event) {
+  if (_clipboardAttempt) {
+    if (!_clipboardAttempt.manual && _clipboardDeadlinePassed(_clipboardAttempt)) {
+      // A suspended/throttled page may not yet have dispatched its timer.
+      // Release the stale read without starting a second read in this gesture.
+      _clipboardReadTimedOut(_clipboardAttempt);
+      return false;
+    }
+    _clipboardNotify(_clipboardAttempt.manual
+      ? 'Finish or cancel the manual paste.'
+      : 'Clipboard read pending. Choose Paste if prompted or wait for the timeout.');
+    return false;
+  }
+  var attempt = {
+    generation: _terminalGeneration, term: _term, socket: _ws,
+    diagnostics: _clipboardDiagnostics(event), manual: false,
+    allowManual: event?.type !== 'contextmenu', readTimer: null, readDeadline: null,
+  };
+  _clipboardAttempt = attempt;
+  if (!_clipboardTargetCurrent(attempt) || !attempt.term) {
+    _clipboardUnavailable('No active terminal connection. Paste again when connected.');
+    return false;
+  }
+  if (window.isSecureContext === false) {
+    _clipboardFallback(attempt, 'insecure-context', 'Clipboard reading requires trusted HTTPS.');
+    return false;
+  }
+  if (!attempt.diagnostics.readTextAvailable) {
+    _clipboardFallback(attempt, 'api-unavailable', 'Clipboard reading is unavailable in this browser.');
+    return false;
+  }
+  function rejected(error) {
+    // A browser promise cannot be cancelled; ignore settlement after timeout,
+    // including while the same attempt is now showing the manual dialog.
+    if (_clipboardAttempt !== attempt || attempt.manual) return;
+    if (_clipboardDeadlinePassed(attempt)) {
+      _clipboardReadTimedOut(attempt);
+      return;
+    }
+    // The exception message can contain implementation details; retain only a
+    // known, non-sensitive error category, not arbitrary exception text.
+    var kind = error?.name === 'NotAllowedError' ? 'NotAllowedError' : 'read-failed';
+    _clipboardFallback(attempt, kind, 'Clipboard read did not complete.');
+  }
+  try {
+    attempt.readDeadline = Date.now() + CLIPBOARD_READ_TIMEOUT_MS;
+    var read = navigator.clipboard.readText();
+    attempt.readTimer = setTimeout(function () {
+      // A cleared timer may already be queued; never mutate a different
+      // attempt or replace a manual buffer. The fallback stops the timer.
+      _clipboardReadTimedOut(attempt);
+    }, CLIPBOARD_READ_TIMEOUT_MS);
+    _clipboardNotify('Reading clipboard. Choose Paste if prompted.');
+    Promise.resolve(read).then(function (text) {
+      if (_clipboardAttempt !== attempt || attempt.manual) return;
+      if (_clipboardDeadlinePassed(attempt)) {
+        _clipboardReadTimedOut(attempt);
+        return;
+      }
+      if (!_clipboardTargetCurrent(attempt)) {
+        if (_clipboardAttempt === attempt) _clipboardUnavailable('Terminal connection changed. Paste again in the intended session.');
+        return;
+      }
+      if (typeof text !== 'string' || !text) {
+        _clipboardFallback(attempt, 'empty', 'The clipboard contains no readable text.');
+        return;
+      }
+      _clipboardInsert(attempt, text);
+    }, rejected);
+  } catch (error) {
+    rejected(error);
+    return false;
+  }
   return true;
 }
 
@@ -298,11 +520,11 @@ function connectWebSocket(remoteId, connectionId) {
   if (_term) {
     _term.onData(function(data) {
       if (_ws && _ws.readyState === WebSocket.OPEN) {
-        // Diagnostic: log every PTY send so a right-click double-paste shows
-        // whether the clipboard text is sent once or twice (and whether xterm
-        // also forwards an SGR mouse sequence). JSON.stringify reveals control
-        // bytes like the \e[200~ bracketed-paste markers and \e[<2;..M mouse.
-        if (_diagOn()) console.log('[seldebug] onData→PTY', JSON.stringify(data).slice(0, 80));
+        // Diagnostics must not reveal pasted text or typed credentials. Count
+        // sends and classify bracketed paste / SGR mouse frames without payloads.
+        if (_diagOn()) console.log('[seldebug] onData→PTY', {
+          bracketedPaste: data.startsWith('\x1b[200~'), sgrMouse: data.startsWith('\x1b[<'),
+        });
         // ttyd protocol: input is type 0x30 ('0') + UTF-8 keystroke bytes
         _ws.send(encodePayload(0x30, data));
       }
@@ -404,6 +626,9 @@ function connectWebSocket(remoteId, connectionId) {
 
     ws.addEventListener('close', function(e) {
       if (ws !== _ws || !isCurrentTerminal()) return; // ignore stale socket/session
+      if (_clipboardAttempt?.socket === ws) {
+        _clipboardUnavailable('Terminal connection closed. Paste again after reconnecting.');
+      }
       // Both codes below judge the name this socket ASKED for. If the session was
       // renamed while the handshake was in flight, they say nothing about it under
       // its new name: fall through to an ordinary retry, which will use that name.
@@ -821,6 +1046,7 @@ function _searchPrev() {
  */
 function openTerminal(sessionName, remoteId, fontSize, connectionId) {
   _terminalGeneration++;
+  _clearClipboardAttempt();
   // Null _currentSession first so any in-flight close handler on the old WS won't
   // schedule a reconnect (it checks `if (!_currentSession) return;`).
   _currentSession = null;
@@ -1024,6 +1250,7 @@ function openTerminal(sessionName, remoteId, fontSize, connectionId) {
  */
 function closeTerminal() {
   _terminalGeneration++;
+  _clearClipboardAttempt();
   _unbindVisualViewport();
   try {
     var _c = document.getElementById('terminal-container');
@@ -1079,6 +1306,7 @@ function renameTerminalSession(oldName, newName) {
 }
 
 // ─── Expose to app.js ─────────────────────────────────────────────────────────
+window._pasteFromClipboard = _pasteFromClipboard;
 window._openTerminal = openTerminal;
 window._closeTerminal = closeTerminal;
 window._renameTerminalSession = renameTerminalSession;
@@ -1189,7 +1417,7 @@ window._fitTerminalToViewport = scheduleTerminalFit;
       }
       return;
     }
-    _pasteFromClipboard();
+    _pasteFromClipboard(e);
   });
 })();
 

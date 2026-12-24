@@ -43,7 +43,7 @@ Last updated: 2026-12-24.
 | ttyd port cleanup can SIGTERM the server itself (`lsof -ti :7682` has no LISTEN filter) | Issue #28; fix proposed in PR #29 | — | #28 |
 | Header strip: every project folder as a pill, MRU order, Other Sessions folder menu (#24) | **DONE** 2026-10-06 | PR #25, v0.9.6.dev10 | `docs/plans/2026-10-06-header-project-folders-plan.md` |
 | Mobile keybar: terminal sizing for the iOS keyboard, Paste key | **DONE** 2026-09-16 | PR #21, v0.9.6.dev8–dev9 | `docs/plans/2026-07-27-mobile-terminal-keybar.md` |
-| Mobile keybar follow-ups | **OPEN**: #14, #16, #17, #18, #19, #20, #22, #23 | — | issues |
+| Mobile keybar follow-ups | **OPEN**: #14, #16, #17, #18, #19, #20, #22, #23, #27 | — | issues |
 | Terminal "Reconnecting…" loop | **DONE** 2026-09-11 | PR #13, v0.9.6.dev6–dev7 | `docs/plans/2026-08-09-terminal-reconnect-loop-investigation.md` |
 | Resource efficiency (poll cycle O(1) in N) | **DONE** 2026-08-09 | PRs #11, #12 | `docs/plans/2026-08-08-resource-efficiency-plan.md` |
 | Mobile terminal keybar | **DONE** 2026-07-28 | PR #9, v0.9.6.dev5 | `docs/plans/2026-07-27-mobile-terminal-keybar.md` |
