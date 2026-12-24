@@ -152,6 +152,17 @@ function _encodePayload(typeChar, str) {
 // connection on which the user initiated it. A session switch, close, or
 // reconnect must never redirect an approved clipboard read into another PTY.
 let _clipboardAttempt = null;
+// WebKit (or a browser permission prompt) can leave the read pending. Do not
+// hold the Paste action indefinitely; this is an application deadline, not a
+// cancellation of the browser promise.
+const CLIPBOARD_READ_TIMEOUT_MS = 12000;
+
+function _stopClipboardReadTimer(attempt) {
+  if (attempt && attempt.readTimer !== null) {
+    clearTimeout(attempt.readTimer);
+    attempt.readTimer = null;
+  }
+}
 
 function _clipboardNotify(message) {
   if (typeof showToast === 'function') showToast(message);
@@ -162,6 +173,7 @@ function _clipboardDialog() {
 }
 
 function _clearClipboardAttempt() {
+  _stopClipboardReadTimer(_clipboardAttempt);
   _clipboardAttempt = null;
   var input = document.getElementById('clipboard-paste-input');
   if (input) input.value = '';
@@ -203,7 +215,10 @@ function _clipboardInsert(attempt, text) {
     if (_clipboardAttempt === attempt) _clipboardUnavailable('Terminal connection changed. Paste again in the intended session.');
     return false;
   }
-  if (!text) return false;
+  if (!text) {
+    _clipboardUnavailable('The clipboard contains no readable text.');
+    return false;
+  }
   try {
     // xterm handles bracketed paste; never synthesize Ctrl+V or send raw input.
     attempt.term.paste(text);
@@ -221,6 +236,14 @@ function _clipboardFallback(attempt, outcome, message) {
     if (_clipboardAttempt === attempt) _clipboardUnavailable('Terminal connection changed. Paste again in the intended session.');
     return;
   }
+  _stopClipboardReadTimer(attempt);
+  // Keep desktop right-click a lightweight action, not an unexpected modal.
+  // The keybar offers the editable-field fallback. In all cases free the
+  // pending API read, so a later explicit gesture can start a fresh attempt.
+  if (!attempt.allowManual) {
+    _clipboardUnavailable(message + ' Use native Paste or right-click to retry.');
+    return;
+  }
   var dialog = _clipboardDialog();
   var input = document.getElementById('clipboard-paste-input');
   var status = document.getElementById('clipboard-paste-message');
@@ -232,7 +255,7 @@ function _clipboardFallback(attempt, outcome, message) {
   }
   attempt.manual = true;
   input.value = '';
-  status.textContent = message;
+  status.textContent = message + ' Paste manually below or cancel and retry.';
   diagnostics.textContent = JSON.stringify({ ...attempt.diagnostics, outcome: outcome }, null, 2);
   try {
     dialog.showModal();
@@ -275,13 +298,34 @@ function _clipboardFallback(attempt, outcome, message) {
   });
 })();
 
+function _clipboardReadTimedOut(attempt) {
+  if (_clipboardAttempt !== attempt || attempt.manual) return;
+  _clipboardFallback(attempt, 'timeout', 'Clipboard read timed out.');
+}
+
+function _clipboardDeadlinePassed(attempt) {
+  return attempt.readDeadline !== null && Date.now() >= attempt.readDeadline;
+}
+
 // Called directly inside the user's gesture (no await or timer before read).
 // Return true only when an operation started; success is reported separately.
 function _pasteFromClipboard(event) {
-  if (_clipboardAttempt) return false;
+  if (_clipboardAttempt) {
+    if (!_clipboardAttempt.manual && _clipboardDeadlinePassed(_clipboardAttempt)) {
+      // A suspended/throttled page may not yet have dispatched its timer.
+      // Release the stale read without starting a second read in this gesture.
+      _clipboardReadTimedOut(_clipboardAttempt);
+      return false;
+    }
+    _clipboardNotify(_clipboardAttempt.manual
+      ? 'Finish or cancel the manual paste.'
+      : 'Clipboard read pending. Choose Paste if prompted or wait for the timeout.');
+    return false;
+  }
   var attempt = {
     generation: _terminalGeneration, term: _term, socket: _ws,
     diagnostics: _clipboardDiagnostics(event), manual: false,
+    allowManual: event?.type !== 'contextmenu', readTimer: null, readDeadline: null,
   };
   _clipboardAttempt = attempt;
   if (!_clipboardTargetCurrent(attempt) || !attempt.term) {
@@ -289,29 +333,47 @@ function _pasteFromClipboard(event) {
     return false;
   }
   if (window.isSecureContext === false) {
-    _clipboardFallback(attempt, 'insecure-context', 'Clipboard reading requires trusted HTTPS. You can still paste manually.');
+    _clipboardFallback(attempt, 'insecure-context', 'Clipboard reading requires trusted HTTPS.');
     return false;
   }
   if (!attempt.diagnostics.readTextAvailable) {
-    _clipboardFallback(attempt, 'api-unavailable', 'Clipboard reading is unavailable in this browser. Paste manually below.');
+    _clipboardFallback(attempt, 'api-unavailable', 'Clipboard reading is unavailable in this browser.');
     return false;
   }
   function rejected(error) {
+    // A browser promise cannot be cancelled; ignore settlement after timeout,
+    // including while the same attempt is now showing the manual dialog.
+    if (_clipboardAttempt !== attempt || attempt.manual) return;
+    if (_clipboardDeadlinePassed(attempt)) {
+      _clipboardReadTimedOut(attempt);
+      return;
+    }
     // The exception message can contain implementation details; retain only a
     // known, non-sensitive error category, not arbitrary exception text.
     var kind = error?.name === 'NotAllowedError' ? 'NotAllowedError' : 'read-failed';
-    _clipboardFallback(attempt, kind, 'Clipboard read did not complete. You can paste manually or cancel and retry.');
+    _clipboardFallback(attempt, kind, 'Clipboard read did not complete.');
   }
   try {
+    attempt.readDeadline = Date.now() + CLIPBOARD_READ_TIMEOUT_MS;
     var read = navigator.clipboard.readText();
+    attempt.readTimer = setTimeout(function () {
+      // A cleared timer may already be queued; never mutate a different
+      // attempt or replace a manual buffer. The fallback stops the timer.
+      _clipboardReadTimedOut(attempt);
+    }, CLIPBOARD_READ_TIMEOUT_MS);
     _clipboardNotify('Reading clipboard. Choose Paste if prompted.');
     Promise.resolve(read).then(function (text) {
+      if (_clipboardAttempt !== attempt || attempt.manual) return;
+      if (_clipboardDeadlinePassed(attempt)) {
+        _clipboardReadTimedOut(attempt);
+        return;
+      }
       if (!_clipboardTargetCurrent(attempt)) {
         if (_clipboardAttempt === attempt) _clipboardUnavailable('Terminal connection changed. Paste again in the intended session.');
         return;
       }
       if (typeof text !== 'string' || !text) {
-        _clipboardFallback(attempt, 'empty', 'The clipboard contains no readable text. Paste manually below or cancel.');
+        _clipboardFallback(attempt, 'empty', 'The clipboard contains no readable text.');
         return;
       }
       _clipboardInsert(attempt, text);

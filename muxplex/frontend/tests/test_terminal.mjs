@@ -2426,6 +2426,8 @@ test('only the open local session follows a rename', () => {
 
 function clipboardHarness(clipboard, secureContext = true) {
   const previousClipboard = globalThis.navigator.clipboard;
+  const previousShowToast = globalThis.showToast;
+  const messages = [];
   const elements = {};
   for (const id of ['dialog', 'input', 'confirm', 'cancel', 'message', 'diagnostics']) {
     const handlers = {};
@@ -2442,8 +2444,9 @@ function clipboardHarness(clipboard, secureContext = true) {
   const t = loadTerminal({ clipboardElements: elements });
   globalThis.window.isSecureContext = secureContext;
   t.patchTimeout(() => t.openTerminal('clipboard-test'));
+  globalThis.showToast = message => messages.push(message);
   return {
-    t,
+    t, messages,
     dialog: elements['clipboard-paste-dialog'],
     input: elements['clipboard-paste-input'],
     confirm: elements['clipboard-paste-confirm'],
@@ -2454,6 +2457,8 @@ function clipboardHarness(clipboard, secureContext = true) {
       t.closeTerminal();
       if (previousClipboard === undefined) delete globalThis.navigator.clipboard;
       else globalThis.navigator.clipboard = previousClipboard;
+      if (previousShowToast === undefined) delete globalThis.showToast;
+      else globalThis.showToast = previousShowToast;
     },
   };
 }
@@ -2642,4 +2647,197 @@ test('diagnostic PTY sends do not log pasted text or typed credentials', () => {
     delete globalThis.location.search;
     h.restore();
   }
+});
+
+// Simulate the application timer, leaving unrelated reconnect timers to the
+// existing harness. This avoids sleeping 12 seconds and asserts cleanup.
+function clipboardTimerHarness() {
+  const originalSet = globalThis.setTimeout, originalClear = globalThis.clearTimeout;
+  const pending = new Map();
+  const callbacks = [];
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms !== 12000) return originalSet(fn, ms, ...args);
+    const handle = {};
+    pending.set(handle, fn);
+    callbacks.push(fn);
+    return handle;
+  };
+  globalThis.clearTimeout = handle => {
+    if (!pending.delete(handle)) originalClear(handle);
+  };
+  return {
+    pending, callbacks,
+    expire() {
+      assert.equal(pending.size, 1, 'exactly one read deadline');
+      const [handle, fn] = pending.entries().next().value;
+      pending.delete(handle);
+      fn();
+    },
+    restore() {
+      globalThis.setTimeout = originalSet;
+      globalThis.clearTimeout = originalClear;
+    },
+  };
+}
+
+test('never-settling keybar clipboard read times out, allows manual paste and a later fresh read', async () => {
+  let reads = 0;
+  const h = clipboardHarness({ readText: () => ++reads === 1 ? new Promise(() => {}) : Promise.resolve('retry') });
+  const timer = clipboardTimerHarness();
+  try {
+    assert.equal(h.t.pasteFromClipboard({ type: 'click' }), true);
+    assert.equal(timer.pending.size, 1);
+    assert.equal(h.t.pasteFromClipboard({ type: 'click' }), false);
+    assert.equal(reads, 1);
+    assert.match(h.messages.at(-1), /pending/i);
+    timer.expire();
+    assert.equal(h.dialog.open, true);
+    assert.equal(JSON.parse(h.diagnostics.textContent).outcome, 'timeout');
+    assert.deepEqual(h.t.pasted, []);
+    h.input.value = 'manual after timeout';
+    h.confirm.fire('click');
+    assert.deepEqual(h.t.pasted, ['manual after timeout']);
+    assert.equal(h.t.pasteFromClipboard({ type: 'click' }), true);
+    await Promise.resolve();
+    assert.equal(reads, 2);
+    assert.deepEqual(h.t.pasted, ['manual after timeout', 'retry']);
+    assert.equal(timer.pending.size, 0);
+  } finally { h.restore(); timer.restore(); }
+});
+
+test('late clipboard success after timeout cannot paste or clear the manual fallback buffer', async () => {
+  const d = clipboardDeferred();
+  const h = clipboardHarness({ readText: () => d.promise });
+  const timer = clipboardTimerHarness();
+  try {
+    h.t.pasteFromClipboard({ type: 'click' });
+    timer.expire();
+    h.input.value = 'typed in fallback';
+    d.resolve('late automatic data');
+    await d.promise;
+    assert.equal(h.dialog.open, true);
+    assert.equal(h.input.value, 'typed in fallback');
+    assert.deepEqual(h.t.pasted, []);
+    h.confirm.fire('click');
+    assert.deepEqual(h.t.pasted, ['typed in fallback']);
+  } finally { h.restore(); timer.restore(); }
+});
+
+test('late rejection and queued stale timeout cannot reset a manual fallback or a newer read', async () => {
+  const first = clipboardDeferred(), second = clipboardDeferred();
+  let reads = 0;
+  const h = clipboardHarness({ readText: () => (++reads === 1 ? first : second).promise });
+  const timer = clipboardTimerHarness();
+  try {
+    h.t.pasteFromClipboard({ type: 'click' });
+    timer.expire();
+    h.input.value = 'keep this buffer';
+    first.reject(new Error('late failure'));
+    await first.promise.catch(() => {});
+    assert.equal(h.input.value, 'keep this buffer');
+    assert.equal(JSON.parse(h.diagnostics.textContent).outcome, 'timeout');
+    h.cancel.fire('click');
+    assert.equal(h.t.pasteFromClipboard({ type: 'click' }), true);
+    timer.callbacks[0](); // emulate an old callback already queued for dispatch
+    assert.equal(h.dialog.open, false);
+    assert.equal(timer.pending.size, 1);
+    second.resolve('new read');
+    await second.promise;
+    assert.deepEqual(h.t.pasted, ['new read']);
+    assert.equal(timer.pending.size, 0);
+  } finally { h.restore(); timer.restore(); }
+});
+
+test('successful or rejected read and session/connection lifecycle clear deadline timers', async () => {
+  const success = clipboardDeferred(), rejected = clipboardDeferred(), never = clipboardDeferred();
+  let reads = 0;
+  const h = clipboardHarness({ readText: () => [success, rejected, never, never][reads++].promise });
+  const timer = clipboardTimerHarness();
+  try {
+    h.t.pasteFromClipboard({ type: 'click' });
+    success.resolve('ok');
+    await success.promise;
+    assert.equal(timer.pending.size, 0);
+    h.t.pasteFromClipboard({ type: 'click' });
+    rejected.reject(new Error('reject'));
+    await rejected.promise.catch(() => {});
+    assert.equal(timer.pending.size, 0);
+    h.cancel.fire('click');
+    h.t.pasteFromClipboard({ type: 'click' });
+    h.t.patchTimeout(() => h.t.openTerminal('new-terminal'));
+    assert.equal(timer.pending.size, 0);
+    timer.callbacks[2]();
+    assert.equal(h.dialog.open, false);
+    h.t.pasteFromClipboard({ type: 'click' });
+    h.t.patchTimeout(() => h.t.fireClose());
+    assert.equal(timer.pending.size, 0);
+    assert.equal(h.dialog.open, false);
+  } finally { h.restore(); timer.restore(); }
+});
+
+test('right-click rejection, empty result and timeout show feedback without a modal and allow retries', async () => {
+  const waits = new Promise(() => {});
+  const results = [() => Promise.reject(new Error('denied')), () => Promise.resolve(''), () => waits, () => Promise.resolve('right-click success')];
+  let reads = 0;
+  const h = clipboardHarness({ readText: () => results[reads++]() });
+  const timer = clipboardTimerHarness();
+  try {
+    const e = { type: 'contextmenu', pointerType: 'mouse' };
+    h.t.pasteFromClipboard(e);
+    await Promise.resolve();
+    assert.equal(h.dialog.open, false);
+    assert.match(h.messages.at(-1), /did not complete/i);
+    assert.equal(timer.pending.size, 0);
+    h.t.pasteFromClipboard(e);
+    await Promise.resolve();
+    assert.equal(h.dialog.open, false);
+    assert.match(h.messages.at(-1), /no readable text/i);
+    h.t.pasteFromClipboard(e);
+    timer.expire();
+    assert.equal(h.dialog.open, false);
+    assert.match(h.messages.at(-1), /timed out/i);
+    assert.equal(h.t.pasteFromClipboard(e), true);
+    await Promise.resolve();
+    assert.deepEqual(h.t.pasted, ['right-click success']);
+    assert.equal(timer.pending.size, 0);
+  } finally { h.restore(); timer.restore(); }
+});
+
+test('elapsed clipboard deadline prevents a stale paste if browser timer dispatch is delayed', async () => {
+  const d = clipboardDeferred();
+  const h = clipboardHarness({ readText: () => d.promise });
+  const timer = clipboardTimerHarness();
+  const originalNow = Date.now;
+  let clock = originalNow();
+  Date.now = () => clock;
+  try {
+    h.t.pasteFromClipboard({ type: 'click' });
+    clock += 12001;
+    d.resolve('late clipboard while page suspended');
+    await d.promise;
+    assert.deepEqual(h.t.pasted, []);
+    assert.equal(h.dialog.open, true);
+    assert.equal(JSON.parse(h.diagnostics.textContent).outcome, 'timeout');
+    assert.equal(timer.pending.size, 0);
+  } finally { Date.now = originalNow; h.restore(); timer.restore(); }
+});
+
+test('a repeat Paste gesture after the elapsed deadline recovers even before timer dispatch', () => {
+  let reads = 0;
+  const h = clipboardHarness({ readText() { reads++; return new Promise(() => {}); } });
+  const timer = clipboardTimerHarness();
+  const originalNow = Date.now;
+  let clock = originalNow();
+  Date.now = () => clock;
+  try {
+    h.t.pasteFromClipboard({ type: 'click' });
+    clock += 12000;
+    assert.equal(h.t.pasteFromClipboard({ type: 'click' }), false);
+    assert.equal(reads, 1);
+    assert.equal(h.dialog.open, true);
+    assert.equal(timer.pending.size, 0);
+    h.cancel.fire('click');
+    assert.equal(h.t.pasteFromClipboard({ type: 'click' }), true);
+    assert.equal(reads, 2);
+  } finally { Date.now = originalNow; h.restore(); timer.restore(); }
 });

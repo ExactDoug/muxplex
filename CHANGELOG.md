@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.9.6.dev15 (unreleased; 2026-12-24) — iPhone terminal paste
+## v0.9.6.dev16 (unreleased; PR #49, 2026-12-24; supersedes unmerged dev15) — iPhone terminal paste
 
 ### Bug fixes
 
@@ -9,6 +9,10 @@
 - Clipboard failures are visible, distinguish missing secure context/API, rejected
   reads and empty clipboard (#22, #27), and offer a native editable-field manual
   paste fallback with explicit confirmation and non-sensitive diagnostics.
+- Clipboard reads have a 12-second application deadline; a hung read cannot
+  disable Paste indefinitely. Keybar reads fall back to manual paste; desktop
+  right-click failures report a toast without interrupting the terminal with a
+  modal. Late promise settlement is ignored even if the manual field is open.
 - Pending reads and manual buffers are scoped to the original live terminal connection,
   cleared on close or session switch, and cannot paste into a different session.
   Paste still uses xterm bracketed paste, never a raw Ctrl+V byte.
@@ -17,7 +21,7 @@
 
 ### Deployment and verification
 
-- Frontend cache-buster bump to 0.9.6.dev15. Run `uv sync --extra dev`, restart,
+- Frontend cache-buster bump to 0.9.6.dev16. Run `uv sync --extra dev`, restart,
   then close/reopen or refresh existing Safari/PWA tabs before testing.
 - Real iPhone iOS 27.2 validation in Safari and installed Home Screen mode remains
   outstanding. Record the diagnostic fields if a read fails; no clipboard text is

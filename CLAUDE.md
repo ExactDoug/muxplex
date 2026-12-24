@@ -137,6 +137,10 @@ Decided 2026-06-04 (fork PRs #1/#2); details in `CHANGELOG.md` v0.6.8 and
    and explicit confirmation. All asynchronous and manual paste paths must validate
    terminal generation/identity and the original live WebSocket before invoking
    xterm paste; clear pending operations and buffers on disconnect/switch/close.
+   Bound reads with a 12-second deadline; when it expires invalidate automatic
+   settlement (even if a manual fallback is still open). Do not let a late
+   clipboard read overwrite or bypass an explicit manual paste. Right-click
+   failures use toast feedback, not a modal; keybar failures offer manual paste.
    Never log clipboard or raw PTY payloads. Real device testing is required to validate
    native WebKit activation/callouts; mocked event tests cannot establish that.
 2. **Right-click copy-or-paste** — gesture semantics: right-click WITH a selection
