@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.9.6.dev14 (unreleased; PR #46, 2026-12-24) — title, rename, grouped and pinned session list
+
+### Features
+
+- **The browser title names the open session (#44)**: `(1) box - muxplex - timebot`, so
+  several muxplex tabs can be told apart. It follows switches and renames, and goes back to
+  `box - muxplex` on the grid.
+- **Rename from the terminal header (#32).** Every local session has a ✎ right beside its
+  name: on the pills, in the folder and Other Sessions menus, and in the phone header. The
+  input opens under the header instead of over the terminal. Escape cancels the rename
+  without leaving the terminal. After a mouse rename you can type in the terminal straight
+  away; keyboard users return to the ✎.
+- **The session list is grouped by project folder (#34)**, in the same order as the header
+  (most recently used first), with `(no folder)` last. With several devices, folders sit
+  under their device. A scrolled list keeps its place when a folder moves to the top. With
+  "Directory auto-views" off, the list is flat as before.
+- **Pin the session list open (#33).** The pin beside the ‹ keeps the list open through
+  session switches and clicks in the terminal, and places it beside the terminal instead of
+  over it in windows narrower than 960px. It is remembered per browser. Below 600px there
+  is no room for both, so the pin is hidden and ignored until the window is wider again.
+
+### Bug fixes
+
+- **A connection drop after renaming the open session no longer shows "Session ended."**
+  The browser kept reconnecting under the old name, and the running ttyd still targeted it.
+  Both now follow the rename, including one made in another browser.
+- **A rename can no longer be interrupted halfway by the background refresh**, which could
+  see the old name missing and stop the terminal. The renamed session also keeps its
+  thumbnail and folder instead of losing them for up to two seconds.
+- A session on another device no longer blocks reusing its name locally.
+- The header's pills no longer overflow after a phone is turned from upright to sideways.
+
+### Deployment
+
+- **Server code changed: restart muxplex.** After updating, run `uv sync --extra dev`, then
+  restart, then reload open muxplex tabs.
+
 ## v0.9.6.dev13 (unreleased; PR #42, 2026-11-10) — split UTF-8 characters
 
 ### Bug fixes
