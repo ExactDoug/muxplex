@@ -7513,20 +7513,21 @@ test('renderSidebar binds no per-item listeners (delegation only)', () => {
 // ---------------------------------------------------------------------------
 
 // Minimal DOM used by the reconciler: children array + insert/remove/append and an
-// innerHTML setter that parses top-level <article> elements into nodes.
+// innerHTML setter that parses top-level <article> (card) and <h4>/<h5> (sidebar
+// heading) elements into nodes.
 let _mxCreated = 0;
 
 function mxParse(html) {
   const out = [];
-  const re = /<article\b([^>]*)>/g;
+  const re = /<(article|h4|h5)\b([^>]*)>/g;
   const hits = [];
   let m;
-  while ((m = re.exec(html)) !== null) hits.push([m.index, m[1]]);
+  while ((m = re.exec(html)) !== null) hits.push([m.index, m[2], m[1]]);
   for (let i = 0; i < hits.length; i++) {
     const start = hits[i][0];
     const attrs = hits[i][1];
     const end = i + 1 < hits.length ? hits[i + 1][0] : html.length;
-    const node = mxEl('article', false);
+    const node = mxEl(hits[i][2], false);
     node.outerHTML = html.slice(start, end);
     const cls = /class="([^"]*)"/.exec(attrs);
     node.className = cls ? cls[1] : '';
@@ -8525,4 +8526,440 @@ test('openSession refuses to mount when a legacy server omits connection_id', as
     window._openTerminal = previous.open;
     window._closeTerminal = previous.close;
   }
+});
+
+// ─── #44 session name in the page title ──────────────────────────────────────
+
+test('page title carries the open session and drops it on Back (#44)', async () => {
+  await withNavigationHarness(async ({ waitFor }) => {
+    app._setServerSettings({ device_name: 'box' });
+    app._setCurrentSessions([{ name: 'other', snapshot: '', bell: { unseen_count: 2 } }]);
+    const a = app.openSession('timebot', { skipAnimation: true });
+    assert.equal(document.title, '(1) box - muxplex - timebot', 'set at once, before /connect answers');
+    const b = app.openSession('netxms', { skipAnimation: true });
+    assert.equal(document.title, '(1) box - muxplex - netxms', 'a switch replaces the name');
+    // The first open was superseded before its turn came, so it never POSTs
+    (await waitFor('/api/sessions/netxms/connect')).resolve({ ok: true });
+    await Promise.all([a, b]);
+    app._applySessionRename('netxms', 'nx');
+    assert.equal(document.title, '(1) box - muxplex - nx', 'a rename shows immediately');
+    app.closeSession({ skipDisconnect: true });
+    assert.equal(document.title, '(1) box - muxplex', 'only the suffix goes away');
+    app._setCurrentSessions([]);
+    app._setServerSettings(null);
+  });
+});
+
+// ─── #32 rename from the terminal header ─────────────────────────────────────
+
+test('local pills carry a labelled rename button beside the pill, never inside it (#32)', () => {
+  for (const isCurrent of [true, false]) {
+    const html = app._epSessionPillHTML({ name: 'a & b', remoteId: '', deviceName: '', bell: true }, isCurrent);
+    assert.match(html, /^<span class="nav-pill-group[^>]*>.*<\/span>$/s, 'one wrapper element, so the strip measures both parts');
+    assert.equal((html.match(/<button/g) || []).length, 2);
+    assert.ok(!/<button(?:(?!<\/button>).)*<button/s.test(html), 'buttons must not nest');
+    assert.match(html, /data-rename="1" data-session="a &amp; b"/);
+    assert.match(html, /aria-label="Rename a &amp; b"/, 'the label says which session');
+  }
+});
+
+test('remote sessions offer no rename in the strip or menus (#32)', () => {
+  const remote = { name: 'r', remoteId: 'dev2', deviceName: 'laptop', bell: false };
+  assert.ok(!app._epSessionPillHTML(remote, true).includes('data-rename'));
+  assert.ok(!app._epMenuItemHTML(remote).includes('data-rename'));
+  assert.match(app._epMenuItemHTML({ name: 'l', remoteId: '', bell: false }), /aria-label="Rename l"/);
+});
+
+test('a zero pill width is not cached — the strip is display:none on phones', () => {
+  // The offscreen measuring element is created once per page, so use a fresh page
+  const path = join(__dirname, '..', 'app.js');
+  const cached = require.cache[require.resolve(path)];
+  delete require.cache[require.resolve(path)];
+  const orig = { body: document.body, create: document.createElement };
+  let width = 0;
+  document.body = { appendChild() {} };
+  document.createElement = () => ({ style: {}, innerHTML: '', get firstElementChild() { return { offsetWidth: width }; } });
+  try {
+    const fresh = require(path);
+    assert.equal(fresh._epMeasureWidth('<button>p</button>'), 0);
+    width = 80; // the phone is turned sideways and the strip appears
+    assert.equal(fresh._epMeasureWidth('<button>p</button>'), 80);
+    width = 0;
+    assert.equal(fresh._epMeasureWidth('<button>p</button>'), 80, 'a real width IS cached');
+  } finally {
+    document.body = orig.body;
+    document.createElement = orig.create;
+    require.cache[require.resolve(path)] = cached;
+  }
+});
+
+/** A document in which the rename input can open; returns its handles. */
+function renameInputEnv() {
+  const old = { create: document.createElement, body: document.body, qs: document.querySelector,
+    get: document.getElementById, active: document.activeElement, timer: globalThis.setTimeout };
+  const inputs = [];
+  let overlays = 0;
+  const toast = { textContent: '', classList: { add() {}, remove() {} } };
+  document.body = {
+    appendChild(n) { overlays++; n.parentNode = document.body; },
+    removeChild(n) { overlays--; n.parentNode = null; document.activeElement = document.body; },
+  };
+  document.createElement = (tag) => {
+    const el = { tag, style: {}, classList: { add() {}, remove() {} }, handlers: {}, offsetWidth: 180,
+      setAttribute() {}, appendChild() {}, addEventListener(t, fn) { this.handlers[t] = fn; },
+      focus() { document.activeElement = el; }, select() {} };
+    if (tag === 'input') inputs.push(el);
+    return el;
+  };
+  document.querySelector = (sel) => (sel === '.expanded-header'
+    ? { getBoundingClientRect: () => ({ bottom: 44 }) } : null);
+  document.getElementById = (id) => (id === 'toast' ? toast : null);
+  globalThis.setTimeout = () => 0;
+  return {
+    toast, get overlays() { return overlays; }, get input() { return inputs[inputs.length - 1]; },
+    key(key) {
+      const e = { key, stopped: false, preventDefault() {}, stopPropagation() { this.stopped = true; } };
+      this.input.handlers.keydown(e);
+      return e;
+    },
+    restore() {
+      document.createElement = old.create; document.body = old.body; document.querySelector = old.qs;
+      document.getElementById = old.get; document.activeElement = old.active; globalThis.setTimeout = old.timer;
+    },
+  };
+}
+
+test('Escape in the rename input stays there and gives focus back (#32)', () => {
+  const env = renameInputEnv();
+  try {
+    const back = [];
+    app._openRenameSessionInput('alpha', '', { left: 100, restoreFocus: (n) => back.push(n) });
+    assert.equal(env.overlays, 1);
+    const e = env.key('Escape');
+    assert.ok(e.stopped, 'the global handler would otherwise also close the terminal');
+    assert.equal(env.overlays, 0);
+    assert.deepEqual(back, ['alpha']);
+  } finally { env.restore(); }
+});
+
+test('rename refuses a local duplicate but allows a remote session\'s name (#32)', () => {
+  const env = renameInputEnv();
+  const oldFetch = globalThis.fetch;
+  const posts = [];
+  globalThis.fetch = (url) => { posts.push(url); return new Promise(() => {}); };
+  app._setCurrentSessions([
+    { name: 'alpha', remoteId: null, snapshot: '' }, { name: 'beta', remoteId: null, snapshot: '' },
+    { name: 'gamma', remoteId: 'dev2', snapshot: '' }]);
+  try {
+    app._openRenameSessionInput('alpha', '');
+    env.input.value = 'beta';
+    env.key('Enter');
+    assert.match(env.toast.textContent, /already exists/);
+    assert.equal(env.overlays, 1, 'the input stays open with the text in it');
+    assert.deepEqual(posts, []);
+    env.input.value = 'gamma';
+    env.key('Enter');
+    assert.deepEqual(posts, ['/api/sessions/alpha/rename'], 'names are unique per device, not across devices');
+  } finally {
+    globalThis.fetch = oldFetch;
+    app._setCurrentSessions([]);
+    env.restore();
+  }
+});
+
+test('a rename click never switches session; focus goes back by how it was opened (#32)', () => {
+  const env = renameInputEnv();
+  const oldFocus = window._focusTerminal;
+  let terminalFocused = 0;
+  window._focusTerminal = () => { terminalFocused++; };
+  app._setViewingSession('cur');
+  try {
+    const btn = { dataset: { rename: '1', session: 'alpha', remoteId: '' }, getBoundingClientRect: () => ({ left: 300 }) };
+    const target = { closest: (sel) => (sel.includes('[data-rename]') ? btn : null) };
+    const click = (pointerType, detail) => {
+      app._epRecordPointerDown({ button: 0, pointerType, target });
+      assert.equal(app._epHandleRenameClick({ target, detail }), true);
+      env.key('Escape');
+    };
+    click('mouse', 1);
+    assert.equal(terminalFocused, 1, 'left on the button, the next Space typed would reopen the input');
+    click('touch', 1);
+    assert.equal(terminalFocused, 1, 'focusing the terminal would raise the on-screen keyboard');
+    click('mouse', 0);
+    assert.equal(terminalFocused, 1, 'keyboard use returns to the control instead');
+    assert.equal(app._getViewingSession(), 'cur');
+    assert.equal(app._epHandleRenameClick({ target: { closest: () => null } }), false);
+  } finally {
+    window._focusTerminal = oldFocus;
+    app._setViewingSession(null);
+    env.restore();
+  }
+});
+
+test('renaming the open session moves the terminal and Back to the new name (#32)', async () => {
+  await withNavigationHarness(async ({ requests, waitFor, terminals }) => {
+    const oldRename = window._renameTerminalSession;
+    const followed = [];
+    window._renameTerminalSession = (a, b) => { followed.push([a, b]); return true; };
+    try {
+      app._setCurrentSessions([{ name: 'old', sessionKey: 'dev1:old', snapshot: '', gitRepo: 'proj' }]);
+      const opening = app.openSession('old', { skipAnimation: true });
+      const connect = await waitFor('/api/sessions/old/connect');
+      app._applySessionRename('old', 'new'); // lands while /connect is still in flight
+      connect.resolve({ ok: true });
+      await opening;
+      assert.deepEqual(followed, [['old', 'new']]);
+      assert.deepEqual(terminals, [['new', '']], 'the terminal must open under the current name');
+      assert.equal(app._getViewingSession(), 'new');
+      await app.closeSession();
+      const del = requests.find((r) => r.opts.method === 'DELETE');
+      assert.match(del.url, /expected_session=new/, 'the old name would be refused as stale');
+    } finally {
+      window._renameTerminalSession = oldRename;
+      app._setCurrentSessions([]);
+    }
+  });
+});
+
+test('a late rename response leaves other sessions alone (#32)', () => {
+  const oldRename = window._renameTerminalSession;
+  const followed = [];
+  window._renameTerminalSession = (a, b) => { followed.push([a, b]); return true; };
+  try {
+    app._setViewingSession('beta');
+    app._setViewingRemoteId('');
+    assert.equal(app._applySessionRename('alpha', 'x'), false);
+    assert.equal(app._getViewingSession(), 'beta', 'the user has moved on to beta');
+    app._setViewingSession('alpha');
+    app._setViewingRemoteId('dev2');
+    assert.equal(app._applySessionRename('alpha', 'x'), false);
+    assert.equal(app._getViewingSession(), 'alpha', 'a remote session sharing the name is not the one renamed');
+    assert.deepEqual(followed, []);
+  } finally {
+    window._renameTerminalSession = oldRename;
+    app._setViewingSession(null);
+    app._setViewingRemoteId('');
+  }
+});
+
+test('a rename made in another browser relabels in place; a dead terminal re-opens (#32)', async () => {
+  await withNavigationHarness(async ({ terminals }) => {
+    const oldRename = window._renameTerminalSession;
+    let follows = true;
+    window._renameTerminalSession = () => follows;
+    try {
+      const at = (name) => {
+        app._setViewingSession(name);
+        app._setViewingRemoteId('');
+        app._setLastLocalOpenAt(0);
+        app._setLastCommittedNavigation({ name, remoteId: '', connectionId: 'lease' });
+      };
+      at('old');
+      await app.reconcileViewingSession({ name: 'new', remoteId: '', connectionId: 'lease' });
+      assert.equal(app._getViewingSession(), 'new');
+      assert.deepEqual(terminals, [], 'same lease = same terminal: it must not be re-opened');
+
+      at('old');
+      follows = false; // this tab already gave up on the old name
+      await app.reconcileViewingSession({ name: 'new', remoteId: '', connectionId: 'lease' });
+      assert.deepEqual(terminals, [['new', '']]);
+
+      at('old');
+      follows = true;
+      await app.reconcileViewingSession({ name: 'new', remoteId: '', connectionId: 'other-lease' });
+      assert.equal(terminals.length, 2, 'a different lease is a real switch');
+    } finally {
+      window._renameTerminalSession = oldRename;
+      app._setLastCommittedNavigation(null);
+    }
+  });
+});
+
+// ─── #34 sidebar grouped by project folder ───────────────────────────────────
+
+/** Compact view of the render items: "@device", "#folder", "session". */
+function sbShape(sessions, settings) {
+  return app.buildSidebarItems(sessions, settings || {}).map((i) =>
+    i.session ? i.session.name : i.device != null ? '@' + i.device : '#' + i.folder);
+}
+
+const sbFleet = [
+  { name: 'loose', snapshot: '', lastAttached: 9999 },
+  { name: 'a-old', gitRepo: 'alpha', snapshot: '', lastAttached: 10 },
+  { name: 'solo', cwdLeaf: 'beta', snapshot: '', lastAttached: 50 },
+  { name: 'a-new', gitRepo: 'alpha', snapshot: '', lastAttached: 90 },
+];
+
+test('sidebar folders: strip order, one-session folders included, no-folder last (#34)', () => {
+  assert.deepEqual(sbShape(sbFleet), ['#alpha', 'a-new', 'a-old', '#beta', 'solo', '#null', 'loose']);
+  assert.deepEqual(sbShape(sbFleet, { autoViewsEnabled: false }), sbFleet.map((s) => s.name),
+    'Directory auto-views off: the plain list, in its own order');
+  assert.deepEqual(sbShape([sbFleet[0]]), ['loose'], 'no folders at all: no "(no folder)" heading either');
+});
+
+test('sidebar folders sit under their device; same-named folders stay apart (#34)', () => {
+  const s = [
+    { name: 'api', gitRepo: 'shop', deviceName: 'box', remoteId: null, snapshot: '' },
+    { name: 'api', gitRepo: 'shop', deviceName: 'laptop', remoteId: 'dev2', snapshot: '' },
+    { name: 'misc', deviceName: 'laptop', remoteId: 'dev2', snapshot: '' },
+  ];
+  assert.deepEqual(sbShape(s, { multi_device_enabled: true }),
+    ['@box', '#shop', 'api', '@laptop', '#shop', 'api', '#null', 'misc']);
+  const keys = app.buildSidebarItems(s, { multi_device_enabled: true }).map((i) => i.key);
+  assert.equal(new Set(keys).size, keys.length, 'every item needs its own key');
+});
+
+/** mxInstall() plus a #sidebar-list; runs `fn(render, list)` in fullscreen. */
+function withSidebar(settings, fn) {
+  const env = mxInstall();
+  const list = mxEl('div', false);
+  const get = document.getElementById;
+  document.getElementById = (id) => (id === 'sidebar-list' ? list : get(id));
+  app._setServerSettings(settings || {});
+  app._setViewMode('fullscreen');
+  try {
+    fn((sessions, cur) => app.renderSidebar(sessions.map((s) => ({ ...s })), cur || null, ''), list);
+  } finally {
+    app._setViewMode('grid');
+    env.restore();
+  }
+}
+
+test('sidebar reconciler keeps headings and cards across polls (#34)', () => {
+  withSidebar({}, (render, list) => {
+    const fleet = sbFleet.map((s) => ({ ...s, sessionKey: 'local:' + s.name }));
+    render(fleet);
+    assert.equal(list.children.length, 7);
+    const before = list.children.slice();
+    render(fleet);
+    assert.ok(list.children.every((n, i) => n === before[i]), 'an unchanged poll must not touch the DOM');
+
+    // One new snapshot: that card only
+    render(fleet.map((s) => (s.name === 'solo' ? { ...s, snapshot: 'x' } : s)));
+    assert.deepEqual(list.children.map((n, i) => n === before[i]), [true, true, true, true, false, true, true]);
+
+    // beta was used last: its group moves up, heading first, nothing duplicated
+    const moved = fleet.map((s) => (s.name === 'solo' ? { ...s, snapshot: 'x', lastAttached: 500 } : s));
+    render(moved);
+    assert.equal(list.children.length, 7);
+    assert.equal(list.children[0], before[3], 'the beta heading is the same node, moved');
+    assert.equal(list.children[2], before[0], 'then alpha');
+  });
+});
+
+test('a scrolled sidebar keeps its place when a folder moves to the top (#34)', () => {
+  withSidebar({}, (render, list) => {
+    const s = ['f0', 'f1', 'f2', 'f3', 'f4', 'f5'].map((f, i) =>
+      ({ name: 's' + i, sessionKey: 'local:s' + i, gitRepo: f, snapshot: '', lastAttached: 100 - i }));
+    render(s);
+    // Headings 20px, cards 100px: positions follow the current child order
+    const lay = () => { let y = 0; for (const n of list.children) { n.offsetHeight = n._mxKey[0] === '\u0001' ? 20 : 100; n.offsetTop = y; y += n.offsetHeight; } };
+    const wrap = list.insertBefore;
+    list.insertBefore = (n, ref) => { const r = wrap(n, ref); lay(); return r; };
+    list.offsetTop = 0;
+    lay();
+    const yOf = (key) => list.children.find((n) => n._mxKey.startsWith(key)).offsetTop - list.scrollTop;
+    const opened = s.map((x) => (x.name === 's4' ? { ...x, lastAttached: 900 } : x));
+
+    list.scrollTop = 250;
+    const y3 = yOf('local:s3');
+    render(opened, 's4');
+    assert.equal(yOf('local:s3'), y3, 'the cards being looked at must not jump');
+    assert.equal(list.scrollTop, 370, 'by the height of the group that moved above');
+
+    list.scrollTop = 0;
+    render(s, 's0');
+    assert.equal(list.scrollTop, 0, 'at the top it stays at the top, showing the folder just used');
+  });
+});
+
+// ─── #33 pinned sidebar ──────────────────────────────────────────────────────
+
+/** A window of `width` with a sidebar, a pin button and a terminal to click. */
+function withPin(width, sidebarOpen, fn) {
+  const cls = new Set();
+  const attrs = {};
+  const patches = [];
+  let clickTerminal = null;
+  const sidebar = { classList: { add: (c) => cls.add(c), remove: (c) => cls.delete(c), contains: (c) => cls.has(c) } };
+  const ids = {
+    'session-sidebar': sidebar,
+    'sidebar-pin-btn': { setAttribute: (k, v) => { attrs[k] = v; } },
+    'terminal-container': { addEventListener: (_t, h) => { clickTerminal = h; } },
+  };
+  const old = { get: document.getElementById, w: window.innerWidth, fetch: globalThis.fetch };
+  document.getElementById = (id) => ids[id] || null;
+  window.innerWidth = width;
+  globalThis.fetch = async (_u, o) => { patches.push(JSON.parse(o.body)); return { ok: true, json: async () => ({}) }; };
+  _localStorageStore = {};
+  app._setSidebarPinned(false);
+  app._setServerSettings({ sidebarOpen });
+  app.bindSidebarClickAway();
+  try {
+    fn({ open: () => !cls.has('sidebar--collapsed'), pinned: () => cls.has('sidebar--pinned'),
+      pressed: () => attrs['aria-pressed'], patches, clickTerminal: () => clickTerminal() });
+  } finally {
+    app._setSidebarPinned(false);
+    _localStorageStore = {};
+    document.getElementById = old.get;
+    window.innerWidth = old.w;
+    globalThis.fetch = old.fetch;
+    app._setServerSettings(null);
+  }
+}
+
+test('a pinned sidebar survives session switches and terminal clicks (#33)', () => {
+  withPin(800, true, (p) => {
+    app.initSidebar();
+    assert.equal(p.pressed(), 'false');
+    app.toggleSidebarPin();
+    assert.ok(p.pinned());
+    assert.equal(p.pressed(), 'true');
+    assert.equal(_localStorageStore['muxplex.sidebarPinned'], '1', 'stored for this browser');
+    p.clickTerminal();
+    assert.ok(p.open(), 'click-away applies only to the floating list');
+    app._setServerSettings({ sidebarOpen: false }); // closed from another screen
+    app.initSidebar();
+    assert.ok(p.open(), 'a switch re-runs initSidebar: the pin wins');
+    assert.deepEqual(p.patches, [], 'and the shared setting is left alone');
+  });
+});
+
+test('unpinning leaves the list open and restores click-away (#33)', () => {
+  withPin(800, false, (p) => {
+    app.toggleSidebarPin();
+    app.initSidebar();
+    app.toggleSidebarPin();
+    assert.equal(p.pressed(), 'false');
+    assert.deepEqual(p.patches, [{ sidebarOpen: true }], 'or the next switch would close it');
+    app.initSidebar();
+    assert.ok(p.open());
+    p.clickTerminal();
+    assert.ok(!p.open());
+  });
+});
+
+test('closing a pinned sidebar unpins it (#33)', () => {
+  withPin(1400, true, (p) => {
+    app.toggleSidebarPin();
+    app.toggleSidebar();
+    assert.ok(!p.open() && !p.pinned());
+    app.initSidebar();
+    assert.ok(!p.open(), 'the next session switch must not bring it back');
+  });
+});
+
+test('the pin is ignored below 600px and returns with the width (#33)', () => {
+  withPin(800, true, (p) => {
+    app.toggleSidebarPin();
+    window.innerWidth = 599;
+    app._syncSidebarPinToWidth();
+    assert.ok(!p.pinned() && !p.open(), 'a phone turned upright gets its terminal back');
+    window.innerWidth = 600;
+    app._syncSidebarPinToWidth();
+    assert.ok(p.pinned() && p.open());
+    app._syncSidebarPinToWidth();
+    assert.ok(p.open(), 'resizing within the range changes nothing');
+    assert.deepEqual(p.patches, [], 'resizing never writes the shared setting');
+  });
 });

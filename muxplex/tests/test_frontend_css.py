@@ -2386,3 +2386,18 @@ def test_css_sidebar_options_btn_styled() -> None:
         "or .sidebar-item to ensure the button fits the sidebar layout "
         "(smaller and compact for the narrower sidebar width)"
     )
+
+
+def test_css_pinned_sidebar_sits_beside_the_terminal():
+    """Below 960px the sidebar floats; pinned it must rejoin the flex row (#33).
+
+    The rule has to come after the ones it overrides: same specificity as the
+    collapsed rule.
+    """
+    media_block = _extract_media_block(read_css(), "@media (max-width: 959px)")
+    block = _extract_rule_block(media_block, ".session-sidebar.sidebar--pinned")
+    assert "position: static" in block
+    assert "min-width: 200px" in block
+    assert media_block.index(".session-sidebar.sidebar--pinned") > media_block.index(
+        ".session-sidebar.sidebar--collapsed"
+    )

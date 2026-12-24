@@ -4071,6 +4071,94 @@ def test_rename_session_cascades_active_session_state(client, monkeypatch, tmp_p
     assert state["active_session"] == "new"
 
 
+def test_rename_session_runs_tmux_and_cascade_under_both_locks(
+    client, monkeypatch, tmp_path
+):
+    """The poll cycle must never see tmux renamed but state.json not.
+
+    It runs entirely under state_lock.  Between the two it would find
+    active_session naming a vanished session, clear it and reap the ttyd that is
+    attached to the session being renamed.  _ttyd_transition_lock keeps an
+    in-flight /connect to the old name from finishing after the rename.
+    """
+    import muxplex.main as main_mod
+    from muxplex.state import load_state, save_state
+
+    save_state({"active_session": "old", "active_remote_id": None, "devices": {}})
+    mock_run_tmux, _ = _rename_mocks(monkeypatch, tmp_path, known=["old"])
+    seen = []
+
+    async def rename(*args):
+        seen.append(
+            (
+                main_mod._ttyd_transition_lock.locked(),
+                main_mod.state_lock.locked(),
+                load_state()["active_session"],
+            )
+        )
+        return ""
+
+    mock_run_tmux.side_effect = rename
+    saved_under_lock = []
+    real_save = main_mod.save_state
+    monkeypatch.setattr(
+        "muxplex.main.save_state",
+        lambda st: saved_under_lock.append(main_mod.state_lock.locked())
+        or real_save(st),
+    )
+
+    response = client.post("/api/sessions/old/rename", json={"new_name": "new"})
+
+    assert response.status_code == 200, response.text
+    assert seen == [(True, True, "old")]
+    assert saved_under_lock == [True]
+    assert load_state()["active_session"] == "new"
+
+
+def test_rename_session_failure_releases_locks_and_keeps_names(
+    client, monkeypatch, tmp_path
+):
+    """A tmux failure must leave the state alone and not wedge the poll cycle."""
+    import muxplex.main as main_mod
+    from muxplex.state import load_state, save_state
+
+    save_state({"active_session": "old", "active_remote_id": None, "devices": {}})
+    mock_run_tmux, _ = _rename_mocks(monkeypatch, tmp_path, known=["old"])
+    mock_run_tmux.side_effect = RuntimeError("duplicate session")
+
+    response = client.post("/api/sessions/old/rename", json={"new_name": "new"})
+
+    assert response.status_code == 500
+    assert load_state()["active_session"] == "old"
+    assert not main_mod.state_lock.locked()
+    assert not main_mod._ttyd_transition_lock.locked()
+
+
+def test_rename_session_moves_caches_even_when_enumeration_fails(
+    client, monkeypatch, tmp_path
+):
+    """The browser polls right after a rename: the session must still have its
+    thumbnail and folder, or its card jumps to "(no folder)" and back."""
+    import muxplex.sessions as sessions_mod
+
+    _rename_mocks(monkeypatch, tmp_path, known=["old"])
+
+    async def broken():
+        raise RuntimeError("tmux busy")
+
+    monkeypatch.setattr("muxplex.main.enumerate_sessions", broken)
+    monkeypatch.setattr(sessions_mod, "_session_list", ["old", "other"])
+    monkeypatch.setattr(sessions_mod, "_snapshots", {"old": "$ make", "other": "x"})
+    monkeypatch.setattr(sessions_mod, "_session_paths", {"old": "/src/proj"})
+
+    response = client.post("/api/sessions/old/rename", json={"new_name": "new"})
+
+    assert response.status_code == 200, response.text
+    assert sessions_mod._session_list == ["new", "other"]
+    assert sessions_mod._snapshots == {"new": "$ make", "other": "x"}
+    assert sessions_mod._session_paths == {"new": "/src/proj"}
+
+
 def test_rename_session_404_for_unknown_session(client, monkeypatch, tmp_path):
     """Renaming a session not in the known list returns 404 and skips tmux."""
     mock_run_tmux, _ = _rename_mocks(

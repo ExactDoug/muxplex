@@ -2348,3 +2348,72 @@ test('the keybar height is subtracted from the terminal', () => {
   assert.strictEqual(container.style.maxHeight, `${500 - 44 - 54}px`,
     'visual viewport minus header minus keybar');
 });
+
+// ─── Renaming the open session (#32) ─────────────────────────────────────────
+// ttyd's attach survives a tmux rename, so the socket stays; only what the NEXT
+// reconnect asks for changes. With the old name the server answers "not found"
+// and the user sees "Session ended." over a session that is running.
+
+const lastName = (env) => new URL(env.wsInstances[env.wsInstances.length - 1].url).searchParams.get('expected_session');
+
+test('a rename keeps the live socket and every reconnect uses the new name', async () => {
+  const env = createReconnectEnv(() => ({ ok: true, status: 200, json: () => Promise.resolve({}) }));
+  env.open('old', '', 'lease-1');
+  assert.strictEqual(window._renameTerminalSession('old', 'new'), true);
+  assert.strictEqual(env.wsInstances.length, 1, 'the healthy socket must be left alone');
+
+  await env.cycle();  // attempt 1: straight to a new socket
+  assert.strictEqual(lastName(env), 'new');
+  await env.cycle();  // attempt 2: recovers through /connect first
+  assert.match(env.fetchCalls[0].url, /^\/api\/sessions\/new\/connect\?reconnect=true&connection_id=lease-1$/);
+  assert.strictEqual(lastName(env), 'new');
+  assert.ok(!env.endedVisible);
+});
+
+test('a retry already scheduled at rename time uses the new name', () => {
+  const env = createReconnectEnv(() => { throw new Error('no POST on the first retry'); });
+  env.open('old');
+  env.fireClose();
+  window._renameTerminalSession('old', 'new');
+  env.runTimer();
+  assert.strictEqual(lastName(env), 'new');
+});
+
+test('a "not found" for the old name does not end a session renamed meanwhile', async () => {
+  // ...as the WebSocket close code
+  let env = createReconnectEnv(() => { throw new Error('unexpected POST'); });
+  env.open('old');
+  window._renameTerminalSession('old', 'new');
+  env.fireClose(4404);
+  assert.ok(!env.endedVisible);
+  env.runTimer();
+  assert.strictEqual(lastName(env), 'new');
+  env.fireClose(4404);
+  assert.ok(env.endedVisible, 'the same answer about the NEW name is final');
+
+  // ...as the /connect status
+  let answer;
+  env = createReconnectEnv(() => new Promise((r) => { answer = r; }));
+  env.open('old');
+  await env.cycle();
+  env.fireClose();
+  env.runTimer();  // POST /connect for "old" is now in flight
+  window._renameTerminalSession('old', 'new');
+  answer({ ok: false, status: 404, json: () => Promise.resolve({}) });
+  await env.flush();
+  assert.ok(!env.endedVisible);
+  env.runTimer();  // settle
+  assert.strictEqual(lastName(env), 'new');
+});
+
+test('only the open local session follows a rename', () => {
+  const env = createReconnectEnv(() => ({ ok: true, status: 200 }));
+  assert.strictEqual(window._renameTerminalSession('a', 'b'), false, 'nothing open');
+  env.open('beta');
+  assert.strictEqual(window._renameTerminalSession('alpha', 'x'), false, 'late response for a session left behind');
+  env.open('alpha', 'dev2');
+  assert.strictEqual(window._renameTerminalSession('alpha', 'x'), false, 'remote session sharing the local name');
+  env.fireClose();
+  env.runTimer();
+  assert.strictEqual(lastName(env), 'alpha');
+});

@@ -943,3 +943,24 @@ def test_get_session_list_and_paths_return_copies():
 
     assert sessions_mod._session_list == ["a"]
     assert sessions_mod._session_paths == {"a": "/x"}
+
+
+def test_rename_session_cache_moves_every_cache_and_rebinds(monkeypatch):
+    """Readers hold the old dicts across awaits, so they must not change under them."""
+    snapshots, paths, times = {"a": "x", "b": "y"}, {"a": "/p"}, {"a": (5, 1)}
+    monkeypatch.setattr(sessions_mod, "_session_list", ["a", "b"])
+    monkeypatch.setattr(sessions_mod, "_snapshots", snapshots)
+    monkeypatch.setattr(sessions_mod, "_session_paths", paths)
+    monkeypatch.setattr(sessions_mod, "_session_times", times)
+
+    sessions_mod.rename_session_cache("a", "z")
+
+    assert sessions_mod._session_list == ["z", "b"]
+    assert sessions_mod._snapshots == {"z": "x", "b": "y"}
+    assert sessions_mod._session_paths == {"z": "/p"}
+    assert sessions_mod._session_times == {"z": (5, 1)}
+    assert (snapshots, paths, times) == (
+        {"a": "x", "b": "y"},
+        {"a": "/p"},
+        {"a": (5, 1)},
+    )

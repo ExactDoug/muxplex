@@ -886,3 +886,53 @@ def test_federation_forwards_remote_terminal_close_code(monkeypatch, remote_code
             "/federation/node-b/terminal/ws?expected_session=alpha&connection_id=lease-alpha"
         ) as ws:
             assert ws.receive()["code"] == remote_code
+
+
+# ---------------------------------------------------------------------------
+# Reconnecting after the open session was renamed (#32)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("spawned_as", "expected_calls"),
+    [
+        ("before-rename", ["kill", "spawn:test-session"]),
+        ("test-session", []),
+        (None, []),
+    ],
+)
+def test_reconnect_respawns_a_ttyd_that_still_targets_the_old_name(
+    monkeypatch, spawned_as, expected_calls
+):
+    """ttyd keeps listening through a rename but still attaches by the old name.
+
+    A listening ttyd for the right session must be left alone: respawning it
+    would drop every other browser showing that session.
+    """
+    calls = []
+
+    async def mock_kill():
+        calls.append("kill")
+
+    async def mock_spawn(name):
+        calls.append("spawn:" + name)
+
+    async def mock_sleep(_delay):
+        pass
+
+    monkeypatch.setattr("muxplex.ttyd._active_target", spawned_as)
+    monkeypatch.setattr("muxplex.main.kill_ttyd", mock_kill)
+    monkeypatch.setattr("muxplex.main.spawn_ttyd", mock_spawn)
+    monkeypatch.setattr(asyncio, "sleep", mock_sleep)
+    monkeypatch.setattr(
+        "muxplex.main.websockets.connect",
+        lambda *a, **kw: FakeTtydWs(responses=["hello"]),
+    )
+
+    with _make_authed_client() as c:
+        with c.websocket_connect(
+            "/terminal/ws?expected_session=test-session&connection_id=test-lease"
+        ) as ws:
+            assert ws.receive_text() == "hello"
+        # Inside the client block: app shutdown kills ttyd on its own
+        assert calls == expected_calls

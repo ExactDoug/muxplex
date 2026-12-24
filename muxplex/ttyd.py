@@ -40,6 +40,8 @@ _log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 _active_process: asyncio.subprocess.Process | None = None
+# The session name the running ttyd was spawned with (None when unknown).
+_active_target: str | None = None
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -144,7 +146,7 @@ async def kill_ttyd() -> bool:
     ``spawn_ttyd`` independently SIGKILLs whatever holds the port immediately
     before binding, which is the check that actually matters.
     """
-    global _active_process
+    global _active_process, _active_target
 
     killed = False
 
@@ -227,6 +229,7 @@ async def kill_ttyd() -> bool:
         await asyncio.sleep(0.3)
 
     _active_process = None
+    _active_target = None
     return killed
 
 
@@ -245,6 +248,18 @@ async def kill_orphan_ttyd() -> bool:
         False — no PID file found, or PID file contained invalid content.
     """
     return await kill_ttyd()
+
+
+def ttyd_targets_other_session(session_name: str) -> bool:
+    """True when the running ttyd was spawned for a different session name.
+
+    ttyd re-runs its fixed ``tmux attach -t <name>`` for every client that
+    connects, so after a tmux rename the name it holds no longer means the
+    session it was spawned for.  Clients already attached are unaffected; a new
+    one needs a respawn.  An unknown target (nothing spawned by this process)
+    is not treated as a mismatch.
+    """
+    return _active_target is not None and _active_target != session_name
 
 
 async def spawn_ttyd(session_name: str) -> asyncio.subprocess.Process:
@@ -267,7 +282,7 @@ async def spawn_ttyd(session_name: str) -> asyncio.subprocess.Process:
     Returns:
         The asyncio.subprocess.Process object for the spawned ttyd.
     """
-    global _active_process
+    global _active_process, _active_target
 
     # Final port-free guard — catches races where kill_ttyd() returned but
     # the old ttyd hasn't fully released the socket yet.
@@ -310,4 +325,5 @@ async def spawn_ttyd(session_name: str) -> asyncio.subprocess.Process:
         raise
 
     _active_process = proc
+    _active_target = session_name
     return proc

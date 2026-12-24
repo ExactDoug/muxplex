@@ -5,7 +5,7 @@ contracts, gotchas) and carries no status. GitHub Issues own item-level state; t
 referenced here by number and never restated. Per-feature design and rationale live in
 `docs/plans/`, linked below.
 
-Last updated: 2026-11-10.
+Last updated: 2026-12-24.
 
 ## Current state
 
@@ -24,12 +24,20 @@ Last updated: 2026-11-10.
   owner reported emoji tables "WAY better". #41's `�` and right-edge fragments appeared
   while wheel-scrolling a large table; none were reported after #42 shipped. If any
   reappear, capture a screenshot and the scrolled content before assuming a new cause.
+- **In review: v0.9.6.dev14** (PR #46, branch `feat/session-nav-ux`), waiting for the owner's
+  check on the live server. It changes server code, so the server needs a restart, not only a
+  tab reload. Suites on the branch, 2026-12-24: pytest **1,488**, `test_app` **568**,
+  `test_terminal` **88**, `test_mobile_keyboard` **16**, all passing. Also driven in Chromium
+  and Firefox with a mocked server. **Not checked:** Safari's engine (Playwright's WebKit lacks
+  system libraries on this machine) or a real phone.
 - **Start new work from `main` in a worktree.**
 
 ## Workstreams
 
 | Workstream | Status | Shipped in | Design / record |
 |---|---|---|---|
+| Session navigation: name in the page title, rename in the header, session list grouped by folder and pinnable (#32, #33, #34, #44) | **IN REVIEW** | PR #46, v0.9.6.dev14 | `CHANGELOG.md` v0.9.6.dev14; `CLAUDE.md` frontend contracts #15–#17, backend #11–#12 |
+| New-session names tmux does not accept fail silently | Issue #45 | — | #45 |
 | Split UTF-8 characters across WebSocket messages showed `�` and stray border fragments (#41) | **DONE** 2026-11-10 | PR #42, v0.9.6.dev13 | `CHANGELOG.md` v0.9.6.dev13; `CLAUDE.md` frontend contract #14 |
 | Emoji cell widths: tables with emoji misaligned because xterm.js counted emoji as one column (tmux counts two) | **DONE** 2026-11-10 | PR #40, v0.9.6.dev12 | `CHANGELOG.md` v0.9.6.dev12; `CLAUDE.md` frontend contract #13 |
 | OSC 52 UTF-8 clipboard + lease-bound local/federated navigation (#30, #31) | **DONE** 2026-11-03. Follow-up #36: stale pre-upgrade tabs should fail closed | PR #35, v0.9.6.dev11 | `CHANGELOG.md` v0.9.6.dev11; `CLAUDE.md` frontend contracts #8, #9 |

@@ -342,10 +342,12 @@ Decided 2026-06-04 (fork PRs #1/#2); details in `CHANGELOG.md` v0.6.8 and
 
 12. **Header-strip folder pills are STRIP-LOCAL and MRU-ordered** (v0.9.6.dev10, #24) —
    `buildStripFolderGroups` groups by `sessionGroupKey` with **no minimum**, so every folder
-   with a live session gets a 📁 pill; `buildAutoViews` deliberately keeps its **≥2** rule
-   (contract #6 / A8) for the dashboard pills, sidebar and search tags. Do not "unify" them.
-   The strip still honours `autoViewsEnabled`. Order = `sessionRecency` (newer of tmux
-   `lastAttached` / `created`), newest first, name tie-break. Load-bearing parts:
+   with a live session gets a 📁 pill, and the sidebar's folder groups reuse it so both show
+   the same order (#34, contract #16); `buildAutoViews` deliberately keeps its **≥2** rule
+   (contract #6 / A8) for the dashboard pills, view dropdowns and search tags. Do not "unify"
+   them. Both the strip and the sidebar groups honour `autoViewsEnabled`. Order =
+   `sessionRecency` (newer of tmux `lastAttached` / `created`), newest first, name
+   tie-break. Load-bearing parts:
    (a) **menu keys are names** (`h:`/`c:` + `v:<view>` / `f:<folder>`, `other`,
    `ungrouped`), never indices — folders reorder on every session switch; (b) pills are
    re-found by **exact attribute comparison** (`_epFindByAttr`), never a selector built from
@@ -389,6 +391,35 @@ Decided 2026-06-04 (fork PRs #1/#2); details in `CHANGELOG.md` v0.6.8 and
    passing raw bytes would also work, but strings to `write()` is the established
    contract here. The OSC 52 handler keeps its own separate `fatal` decoder, since each
    call decodes one complete payload.
+
+15. **Renaming the open session never touches the connection** (v0.9.6.dev14, #32) — the
+   ttyd attach survives a tmux rename, so only the name used by the *next* reconnect changes.
+   (a) `terminal.js` identifies a terminal by `_terminalGeneration`, **not by name**, and
+   reads `_currentSession` when it makes a request. A captured name gets a 404 after a rename
+   and shows "Session ended." over a live session. A 404/409/4404/4409 answering a request
+   made under a since-changed name is therefore retried, not final. (b) All in-tab state goes
+   through `_applySessionRename`, which is identity-guarded: a late response must not relabel
+   a session opened since, nor a remote one sharing the name. (c) Same lease + different name
+   in a poll = renamed in another browser: relabel in place, do not re-open. (d) ✎ buttons
+   are **siblings** of the pill inside one `.nav-pill-group` (nested buttons are invalid, and
+   `_epMeasureWidth` measures one element). Every ✎ click goes through
+   `_epHandleRenameClick` *before* the `[data-session]` lookup, since ✎ carries that too.
+   (e) The rename input stops Escape from propagating; `handleGlobalKeydown` would otherwise
+   also close the terminal.
+
+16. **The sidebar is ONE keyed list** (v0.9.6.dev14, #34) — `buildSidebarItems` returns
+   device headings, folder headings and cards in order, and all of them go through
+   `_reconcileKeyedList`, multi-device included. Do not add a path that rewrites
+   `#sidebar-list` with `innerHTML` in a browser: it would drop focus and scroll on every
+   poll. `_keepSidebarPlace` does the scroll anchoring itself, so `.sidebar-list` sets
+   `overflow-anchor: none` (the browser's own would correct twice).
+
+17. **The sidebar pin is per BROWSER, `sidebarOpen` is per server** (v0.9.6.dev14, #33) —
+   the pin lives in `localStorage` (`muxplex.sidebarPinned`), because server settings are
+   shared by every screen and synced to peers. A pinned list ignores `sidebarOpen` and never
+   writes it, except when unpinning, so the list stays open. Below 600px the pin is ignored,
+   not cleared. Pinning only changes the CSS layout (`.sidebar--pinned` rejoins the flex row
+   below 960px); the terminal refits through its own ResizeObserver (contract #11).
 
 ## Hard-won backend contracts (2026-08-08 efficiency work; tests enforce them)
 
@@ -444,6 +475,20 @@ fails loudly rather than silently costing O(N) again.
    pre-#24 parser", not "never drops". `_session_times` is **rebound wholesale**, never
    mutated, and `_session_time_fields` is the one normalisation used by both payload
    builders and `_sessions_payload_key`.
+
+11. **A rename is atomic to the poll cycle** (v0.9.6.dev14, #32) — `rename_session` runs the
+   tmux rename and every cascade under `_ttyd_transition_lock` **then** `state_lock` (that
+   order everywhere). Split them, and a poll can see `active_session` naming a vanished
+   session and reap the ttyd of the session being renamed. `rename_session_cache` moves the
+   in-memory caches but **not** the snapshot change keys: a missing key captures, which is
+   the safe direction (contract #3).
+
+12. **A listening ttyd may target an old name** (v0.9.6.dev14, #32) — ttyd re-runs its fixed
+   `tmux attach -t <name>` per client, so after a rename it still asks for the old one.
+   `ttyd.py` remembers the name it spawned (`_active_target`) and `terminal_ws_proxy`
+   respawns when it differs from the session being attached. An unknown target is not a
+   mismatch. The conftest resets it per test; without that, a leftover name makes an unmocked
+   proxy test start a real ttyd.
 
 ## Documentation map
 
