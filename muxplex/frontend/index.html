@@ -169,6 +169,22 @@
   <!-- ── Toast notification ──────────────────────────────────────────────── -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite" aria-atomic="true"></div>
 
+  <!-- Native manual paste fallback: text is local until explicitly confirmed. -->
+  <dialog id="clipboard-paste-dialog" class="clipboard-paste-dialog" aria-labelledby="clipboard-paste-title">
+    <h2 id="clipboard-paste-title">Paste into terminal</h2>
+    <p id="clipboard-paste-message" role="status"></p>
+    <label for="clipboard-paste-input">Press and hold in the field, then choose Paste.</label>
+    <textarea id="clipboard-paste-input" rows="4" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+    <details>
+      <summary>Clipboard diagnostics (no clipboard text)</summary>
+      <pre id="clipboard-paste-diagnostics"></pre>
+    </details>
+    <div class="clipboard-paste-actions">
+      <button type="button" id="clipboard-paste-cancel" autofocus>Cancel</button>
+      <button type="button" id="clipboard-paste-confirm">Paste into terminal</button>
+    </div>
+  </dialog>
+
   <!-- ── Settings ──────────────────────────────────────────────────────────── -->
   <div id="settings-backdrop" class="settings-backdrop hidden"></div>
   <dialog id="settings-dialog" class="settings-dialog">

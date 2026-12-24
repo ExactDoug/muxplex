@@ -3376,3 +3376,36 @@ body {
   margin: 4px 0;
   background: var(--border-subtle);
 }
+
+
+/* Clipboard fallback: native text editing remains available even without the
+   async Clipboard API. Keep the dialog scrollable in short mobile viewports. */
+.clipboard-paste-dialog {
+  width: min(420px, calc(100% - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  margin: auto;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-secondary);
+  color: var(--text);
+}
+.clipboard-paste-dialog::backdrop { background: var(--bg-overlay); }
+.clipboard-paste-dialog h2 { font-size: 18px; margin: 0 0 12px; }
+.clipboard-paste-dialog p, .clipboard-paste-dialog label {
+  display: block; font-size: 14px; line-height: 1.4; margin: 0 0 10px;
+}
+.clipboard-paste-dialog textarea {
+  width: 100%; box-sizing: border-box; resize: vertical; font: 16px monospace;
+  color: var(--text); background: var(--bg); border: 1px solid var(--border);
+  border-radius: 6px; padding: 8px; margin-bottom: 12px;
+}
+.clipboard-paste-dialog details { font-size: 12px; color: var(--text-muted); }
+.clipboard-paste-dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.clipboard-paste-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
+.clipboard-paste-actions button {
+  border: 1px solid var(--border); border-radius: 6px; padding: 10px;
+  background: var(--bg-surface); color: var(--text); font: inherit; cursor: pointer;
+}
+#clipboard-paste-confirm { color: var(--accent); border-color: var(--accent); }

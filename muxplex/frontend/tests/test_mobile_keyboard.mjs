@@ -350,3 +350,71 @@ test('toolbarHeight is exported so terminal.js can subtract the keybar', () => {
     restore();
   }
 });
+
+
+function pasteButtonHarness() {
+  const handlers = new Map();
+  const events = [];
+  const { api, restore } = loadFresh({
+    document: { createElement: () => ({
+      setAttribute() {},
+      addEventListener(type, fn) { handlers.set(type, fn); },
+    }) },
+    _term: { focus() { events.push('focus'); }, input() { events.push('input'); } },
+    _pasteFromClipboard(event) { events.push(event.type); return true; },
+  });
+  api.makeButton(api.ctrlKeys().find(k => k.action === 'paste'));
+  return {
+    events, restore,
+    fire(type, options = {}) {
+      handlers.get(type)?.({
+        type, isTrusted: true, detail: 1, pointerType: 'touch', pointerId: 1,
+        clientX: 10, clientY: 10, preventDefault() {}, ...options,
+      });
+    },
+  };
+}
+
+test('Paste waits for trusted click, never reads on touch pointerdown or refocuses xterm', () => {
+  const h = pasteButtonHarness();
+  try {
+    h.fire('pointerdown');
+    h.fire('pointerup');
+    assert.deepEqual(h.events, []);
+    h.fire('click');
+    assert.deepEqual(h.events, ['click']);
+  } finally { h.restore(); }
+});
+
+test('Paste ignores drag and cancelled pointer gestures and synthetic clicks', () => {
+  const h = pasteButtonHarness();
+  try {
+    h.fire('pointerdown');
+    h.fire('pointermove', { clientX: 40 });
+    h.fire('pointerup');
+    h.fire('click');
+    h.fire('pointerdown');
+    h.fire('pointercancel');
+    h.fire('click');
+    h.fire('click', { isTrusted: false });
+    assert.deepEqual(h.events, []);
+    h.fire('pointerdown');
+    h.fire('pointerup');
+    h.fire('click');
+    assert.deepEqual(h.events, ['click']);
+  } finally { h.restore(); }
+});
+
+test('Paste uses semantic keyboard activation and mouse click without duplicate reads', () => {
+  const h = pasteButtonHarness();
+  try {
+    h.fire('keydown', { key: 'Enter' });
+    h.fire('click', { detail: 0, pointerType: '' });
+    h.fire('keydown', { key: ' ' });
+    h.fire('click', { detail: 0, pointerType: '' });
+    h.fire('pointerdown', { pointerType: 'mouse' });
+    h.fire('pointerup', { pointerType: 'mouse' });
+    h.fire('click', { pointerType: 'mouse' });
+    assert.deepEqual(h.events, ['click', 'click', 'click']);
+  } finally { h.restore(); }
+});

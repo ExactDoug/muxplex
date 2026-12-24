@@ -52,6 +52,7 @@ function loadTerminal(opts = {}) {
   let capturedOnResizeFn = null;
   let capturedOsc52Handler = null;
   let termWriteMessages = [];
+  const pasted = [];
   let lastWsInstance = null;
   let wsCreateCount = 0;
 
@@ -89,6 +90,7 @@ function loadTerminal(opts = {}) {
     },
     dispose: () => {},
     write: (data) => { termWriteMessages.push(data); },
+    paste: (text) => { pasted.push(text); },
     focus: () => { focusCallCount++; },
     attachCustomKeyEventHandler: () => {},
     getSelection: () => '',
@@ -130,6 +132,7 @@ function loadTerminal(opts = {}) {
   globalThis.location = { protocol: 'http:', host: 'localhost' };
   globalThis.document = {
     getElementById: (id) => {
+      if (opts.clipboardElements?.[id]) return opts.clipboardElements[id];
       if (id === 'terminal-container') return makeContainerStub();
       if (id === 'reconnect-overlay') return { classList: { add: () => {}, remove: () => {} } };
       return null;
@@ -181,6 +184,8 @@ function loadTerminal(opts = {}) {
   globalThis.WebSocket.OPEN = 1;
 
   return {
+    pasteFromClipboard: globalThis.window._pasteFromClipboard,
+    pasted,
     openTerminal: globalThis.window._openTerminal,
     closeTerminal: globalThis.window._closeTerminal,
     get onDataCallCount() { return onDataCallCount; },
@@ -1388,12 +1393,12 @@ test('terminal.js right-click pastes from the browser clipboard when nothing is 
     'must define _pasteFromClipboard for the right-click path');
   assert.ok(source.includes('navigator.clipboard.readText'),
     '_pasteFromClipboard must use navigator.clipboard.readText (no native paste event on right-click)');
-  assert.ok(source.includes('_term.paste('),
-    'must paste via _term.paste() so multi-line pastes use bracketed paste');
+  assert.ok(source.includes('attempt.term.paste('),
+    'must paste via the captured terminal\'s paste() so multi-line pastes use bracketed paste');
   const blockStart = source.indexOf('initRightClickCopyPaste');
   assert.ok(blockStart !== -1, 'must define initRightClickCopyPaste');
   const block = source.substring(blockStart, source.indexOf('})();', blockStart));
-  assert.ok(block.includes('_pasteFromClipboard()'),
+  assert.ok(block.includes('_pasteFromClipboard(e)'),
     'plain right-click with no selection must paste the clipboard');
   assert.ok(block.includes('e.shiftKey || e.ctrlKey'),
     'modified right-clicks must still open the browser context menu');
@@ -1426,7 +1431,7 @@ test('terminal.js right-click with an active selection copies and does NOT paste
   const ctxBlock = block.substring(ctxStart);
   const flagIdx = ctxBlock.indexOf('hadSelectionOnRightDown');
   assert.ok(flagIdx !== -1, 'contextmenu must check the mousedown-sampled flag');
-  const guardBlock = ctxBlock.substring(flagIdx, ctxBlock.indexOf('_pasteFromClipboard()'));
+  const guardBlock = ctxBlock.substring(flagIdx, ctxBlock.indexOf('_pasteFromClipboard(e)'));
   assert.ok(guardBlock.includes('return'),
     'selection branch must return before the paste call — copy and paste must never both fire');
 });
@@ -1463,7 +1468,7 @@ test('terminal.js right-click treats a selection live at EITHER mousedown OR con
     'contextmenu must gate on hadSelectionOnRightDown || _term.hasSelection() (close the desync race)');
   // The selection branch must still return before the paste call.
   const decisionIdx = ctxBlock.indexOf('hadSelectionOnRightDown');
-  const guardBlock = ctxBlock.substring(decisionIdx, ctxBlock.indexOf('_pasteFromClipboard()'));
+  const guardBlock = ctxBlock.substring(decisionIdx, ctxBlock.indexOf('_pasteFromClipboard(e)'));
   assert.ok(guardBlock.includes('return'),
     'copy branch must return before _pasteFromClipboard() — copy and paste must never both fire');
 });
@@ -2416,4 +2421,225 @@ test('only the open local session follows a rename', () => {
   env.fireClose();
   env.runTimer();
   assert.strictEqual(lastName(env), 'alpha');
+});
+
+
+function clipboardHarness(clipboard, secureContext = true) {
+  const previousClipboard = globalThis.navigator.clipboard;
+  const elements = {};
+  for (const id of ['dialog', 'input', 'confirm', 'cancel', 'message', 'diagnostics']) {
+    const handlers = {};
+    elements['clipboard-paste-' + id] = {
+      value: '', textContent: '', open: false,
+      addEventListener(type, fn) { handlers[type] = fn; },
+      fire(type, event = {}) { handlers[type]?.(event); },
+      showModal() { this.open = true; },
+      close() { this.open = false; this.fire('close'); },
+    };
+  }
+  if (clipboard === undefined) delete globalThis.navigator.clipboard;
+  else globalThis.navigator.clipboard = clipboard;
+  const t = loadTerminal({ clipboardElements: elements });
+  globalThis.window.isSecureContext = secureContext;
+  t.patchTimeout(() => t.openTerminal('clipboard-test'));
+  return {
+    t,
+    dialog: elements['clipboard-paste-dialog'],
+    input: elements['clipboard-paste-input'],
+    confirm: elements['clipboard-paste-confirm'],
+    cancel: elements['clipboard-paste-cancel'],
+    diagnostics: elements['clipboard-paste-diagnostics'],
+    message: elements['clipboard-paste-message'],
+    restore() {
+      t.closeTerminal();
+      if (previousClipboard === undefined) delete globalThis.navigator.clipboard;
+      else globalThis.navigator.clipboard = previousClipboard;
+    },
+  };
+}
+
+function clipboardDeferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+test('clipboard starts synchronously, deduplicates pending reads and pastes once into captured xterm', async () => {
+  const d = clipboardDeferred();
+  let reads = 0;
+  const h = clipboardHarness({ readText() { reads++; return d.promise; } });
+  try {
+    const focusBefore = h.t.focusCallCount;
+    assert.equal(h.t.pasteFromClipboard({ type: 'click' }), true);
+    assert.equal(reads, 1);
+    assert.equal(h.t.pasteFromClipboard(), false);
+    assert.equal(reads, 1);
+    assert.equal(h.t.focusCallCount, focusBefore);
+    d.resolve('first\nsecond');
+    await d.promise;
+    assert.deepEqual(h.t.pasted, ['first\nsecond']);
+    assert.equal(h.dialog.open, false);
+    assert.equal(h.t.sentMessages.length, 0, 'no synthetic raw PTY input');
+  } finally { h.restore(); }
+});
+
+test('clipboard results cannot cross a session switch even when terminal identity is reused by a mock', async () => {
+  const d = clipboardDeferred();
+  const h = clipboardHarness({ readText: () => d.promise });
+  try {
+    h.t.pasteFromClipboard();
+    h.t.patchTimeout(() => h.t.openTerminal('different-session'));
+    d.resolve('must not paste');
+    await d.promise;
+    assert.deepEqual(h.t.pasted, []);
+    assert.equal(h.dialog.open, false);
+  } finally { h.restore(); }
+});
+
+test('switching session while a read is pending does not cancel or redirect a newer read', async () => {
+  const first = clipboardDeferred(), second = clipboardDeferred();
+  let calls = 0;
+  const h = clipboardHarness({ readText: () => (++calls === 1 ? first : second).promise });
+  try {
+    h.t.pasteFromClipboard();
+    h.t.patchTimeout(() => h.t.openTerminal('different-session'));
+    h.t.pasteFromClipboard();
+    first.reject(new Error('old read'));
+    await first.promise.catch(() => {});
+    assert.equal(h.dialog.open, false);
+    second.resolve('new session only');
+    await second.promise;
+    assert.deepEqual(h.t.pasted, ['new session only']);
+  } finally { h.restore(); }
+});
+
+test('clipboard read rejection displays safe diagnostic and manual paste requires confirmation', async () => {
+  const d = clipboardDeferred();
+  const h = clipboardHarness({ readText: () => d.promise });
+  try {
+    h.t.pasteFromClipboard({ type: 'click', pointerType: 'touch', isTrusted: true });
+    const error = new Error('sensitive message must not appear');
+    error.name = 'NotAllowedError';
+    d.reject(error);
+    await d.promise.catch(() => {});
+    assert.equal(h.dialog.open, true);
+    const diag = JSON.parse(h.diagnostics.textContent);
+    assert.equal(diag.outcome, 'NotAllowedError');
+    assert.equal(diag.pointerType, 'touch');
+    assert.ok(!h.diagnostics.textContent.includes(error.message));
+    h.input.value = 'manual\ntext';
+    assert.deepEqual(h.t.pasted, []);
+    h.confirm.fire('click');
+    assert.deepEqual(h.t.pasted, ['manual\ntext']);
+    assert.equal(h.input.value, '');
+    assert.equal(h.dialog.open, false);
+    h.confirm.fire('click');
+    assert.equal(h.t.pasted.length, 1);
+  } finally { h.restore(); }
+});
+
+test('clipboard fallback distinguishes insecure context and missing API; never reads on insecure origin', () => {
+  let calls = 0;
+  let h = clipboardHarness({ readText() { calls++; } }, false);
+  try {
+    assert.equal(h.t.pasteFromClipboard(), false);
+    assert.equal(calls, 0);
+    assert.equal(JSON.parse(h.diagnostics.textContent).outcome, 'insecure-context');
+    h.input.value = 'cancel this';
+    h.cancel.fire('click');
+    assert.equal(h.input.value, '');
+    assert.equal(h.dialog.open, false);
+  } finally { h.restore(); }
+  h = clipboardHarness(undefined);
+  try {
+    h.t.pasteFromClipboard();
+    assert.equal(h.dialog.open, true);
+    assert.equal(JSON.parse(h.diagnostics.textContent).outcome, 'api-unavailable');
+    h.input.value = 'manual fallback works';
+    h.confirm.fire('click');
+    assert.deepEqual(h.t.pasted, ['manual fallback works']);
+  } finally { h.restore(); }
+});
+
+test('empty clipboard and synchronous read failure are distinct outcomes', async () => {
+  let h = clipboardHarness({ readText: () => Promise.resolve('') });
+  try {
+    h.t.pasteFromClipboard();
+    await Promise.resolve();
+    assert.equal(JSON.parse(h.diagnostics.textContent).outcome, 'empty');
+    assert.deepEqual(h.t.pasted, []);
+  } finally { h.restore(); }
+  h = clipboardHarness({ readText() { throw Error('read failure'); } });
+  try {
+    assert.equal(h.t.pasteFromClipboard(), false);
+    assert.equal(JSON.parse(h.diagnostics.textContent).outcome, 'read-failed');
+  } finally { h.restore(); }
+});
+
+test('manual buffer is cleared on terminal close, modal Escape, and session switch', () => {
+  const h = clipboardHarness(undefined);
+  try {
+    h.t.pasteFromClipboard();
+    h.input.value = 'private buffer';
+    let stopped = false, prevented = false;
+    h.dialog.fire('keydown', { stopPropagation() { stopped = true; } });
+    h.dialog.fire('cancel', { preventDefault() { prevented = true; } });
+    assert.ok(stopped && prevented);
+    assert.equal(h.input.value, '');
+    assert.equal(h.dialog.open, false);
+    h.t.pasteFromClipboard();
+    h.input.value = 'another private buffer';
+    h.t.patchTimeout(() => h.t.openTerminal('different-session'));
+    h.confirm.fire('click');
+    assert.deepEqual(h.t.pasted, []);
+    assert.equal(h.input.value, '');
+    h.t.pasteFromClipboard();
+    h.input.value = 'close this';
+    h.t.closeTerminal();
+    assert.equal(h.input.value, '');
+    assert.equal(h.dialog.open, false);
+  } finally { h.restore(); }
+});
+
+test('connection close clears manual contents and invalidates pending clipboard approval', async () => {
+  let h = clipboardHarness(undefined);
+  try {
+    h.t.pasteFromClipboard();
+    h.input.value = 'private field';
+    h.t.patchTimeout(() => h.t.fireClose());
+    assert.equal(h.dialog.open, false);
+    assert.equal(h.input.value, '');
+    h.confirm.fire('click');
+    assert.deepEqual(h.t.pasted, []);
+  } finally { h.restore(); }
+  const d = clipboardDeferred();
+  h = clipboardHarness({ readText: () => d.promise });
+  try {
+    h.t.pasteFromClipboard();
+    h.t.patchTimeout(() => h.t.fireClose());
+    h.t.patchTimeout(() => h.t.fireReconnect());
+    d.resolve('old connection');
+    await d.promise;
+    assert.deepEqual(h.t.pasted, []);
+  } finally { h.restore(); }
+});
+
+test('diagnostic PTY sends do not log pasted text or typed credentials', () => {
+  const h = clipboardHarness(undefined);
+  const log = console.log;
+  const logs = [];
+  try {
+    globalThis.location.search = '?seldebug=1';
+    console.log = (...args) => logs.push(args);
+    h.t.capturedOnDataFn('\x1b[200~private paste\x1b[201~');
+    h.t.capturedOnDataFn('private credential');
+    const serialized = JSON.stringify(logs);
+    assert.ok(serialized.includes('bracketedPaste'));
+    assert.ok(!serialized.includes('private paste'));
+    assert.ok(!serialized.includes('private credential'));
+  } finally {
+    console.log = log;
+    delete globalThis.location.search;
+    h.restore();
+  }
 });
