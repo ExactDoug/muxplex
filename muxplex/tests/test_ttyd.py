@@ -524,3 +524,26 @@ async def test_kill_orphan_ttyd_handles_invalid_pid_file_content():
 
     assert result is False
     assert not pid_path.exists(), "Invalid PID file should be removed"
+
+
+# ---------------------------------------------------------------------------
+# Which session the running ttyd attaches to (rename support, #32)
+# ---------------------------------------------------------------------------
+
+
+async def test_ttyd_target_follows_spawn_and_kill(monkeypatch):
+    """ttyd re-runs `tmux attach -t <name>` per client, so the name must be known."""
+    assert not ttyd_mod.ttyd_targets_other_session("any"), "nothing spawned: no claim"
+
+    with patch(
+        "asyncio.create_subprocess_exec",
+        new=AsyncMock(return_value=_make_mock_ttyd_process(pid=4242)),
+    ):
+        await spawn_ttyd("before")
+    assert not ttyd_mod.ttyd_targets_other_session("before")
+    assert ttyd_mod.ttyd_targets_other_session("after")
+
+    ttyd_mod.TTYD_PID_PATH.unlink()
+    monkeypatch.setattr(ttyd_mod, "_active_process", None)
+    await kill_ttyd()
+    assert not ttyd_mod.ttyd_targets_other_session("after")

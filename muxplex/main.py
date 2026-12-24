@@ -57,6 +57,7 @@ from muxplex.sessions import (
     get_session_times,
     get_snapshots,
     list_session_paths,
+    rename_session_cache,
     resolve_git_repo,
     run_tmux,
     snapshot_all,
@@ -88,7 +89,13 @@ from muxplex.views import (
     rename_session_key,
 )
 from muxplex.identity import load_device_id
-from muxplex.ttyd import kill_orphan_ttyd, kill_ttyd, spawn_ttyd, TTYD_PORT
+from muxplex.ttyd import (
+    kill_orphan_ttyd,
+    kill_ttyd,
+    spawn_ttyd,
+    ttyd_targets_other_session,
+    TTYD_PORT,
+)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -1245,27 +1252,34 @@ async def rename_session(name: str, payload: RenameSessionPayload) -> dict:
         raise HTTPException(status_code=400, detail=err)
 
     _log.info("Renaming session '%s' -> '%s'", old_name, new_name)
-    try:
-        await run_tmux("rename-session", "-t", old_name, new_name)
-    except (RuntimeError, FileNotFoundError) as exc:
-        raise HTTPException(status_code=500, detail=f"tmux rename failed: {exc}")
+    # The tmux rename and the state cascade share ONE state_lock hold.  The poll
+    # cycle runs entirely under that lock: if it could enumerate tmux between the
+    # two, it would see active_session naming a session that no longer exists,
+    # clear it, and reap the ttyd attached to the session being renamed.
+    # _ttyd_transition_lock (always taken first, as everywhere else) makes a
+    # /connect to the old name finish before the rename, instead of recording the
+    # old name as active after it.
+    async with _ttyd_transition_lock, state_lock:
+        try:
+            await run_tmux("rename-session", "-t", old_name, new_name)
+        except (RuntimeError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=500, detail=f"tmux rename failed: {exc}")
 
-    device_id = load_device_id()
-    old_key = f"{device_id}:{old_name}"
-    new_key = f"{device_id}:{new_name}"
+        device_id = load_device_id()
+        old_key = f"{device_id}:{old_name}"
+        new_key = f"{device_id}:{new_name}"
 
-    # Cascade 1: view membership + hidden state (syncable -> propagates to peers).
-    settings = load_settings()
-    rename_session_key(settings, old_key, new_key, old_name)
-    patch_settings(
-        {
-            "views": settings.get("views", []),
-            "hidden_sessions": settings.get("hidden_sessions", []),
-        }
-    )
+        # Cascade 1: view membership + hidden state (syncable -> propagates to peers).
+        settings = load_settings()
+        rename_session_key(settings, old_key, new_key, old_name)
+        patch_settings(
+            {
+                "views": settings.get("views", []),
+                "hidden_sessions": settings.get("hidden_sessions", []),
+            }
+        )
 
-    # Cascade 2: persistent state.
-    async with state_lock:
+        # Cascade 2: persistent state.
         state = load_state()
         if state.get("active_session") == old_name and not state.get(
             "active_remote_id"
@@ -1282,13 +1296,15 @@ async def rename_session(name: str, payload: RenameSessionPayload) -> dict:
             dev["viewing_session"] = new_name
         save_state(state)
 
-    # Refresh the in-memory name cache so an immediate re-connect to the new
-    # name doesn't 404 before the next poll cycle updates it.
-    try:
-        names = await enumerate_sessions()
-        update_session_cache(names, get_snapshots())
-    except Exception:  # noqa: BLE001 — cache refresh is best-effort
-        pass
+        # Cascade 3: in-memory caches, so the next /api/sessions (the browser
+        # polls straight after a rename) still has the session's thumbnail and
+        # folder, and an immediate re-connect to the new name doesn't 404.
+        rename_session_cache(old_name, new_name)
+        try:
+            names = await enumerate_sessions()
+            update_session_cache(names, get_snapshots())
+        except Exception:  # noqa: BLE001 — cache refresh is best-effort
+            pass
 
     return {"ok": True, "name": new_name, "old_name": old_name}
 
@@ -1594,7 +1610,9 @@ async def terminal_ws_proxy(websocket: WebSocket) -> None:
 
                 # Only the validated, still-live session can have ttyd
                 # respawned. A dead session must never restart the loop.
-                if not _ttyd_is_listening():
+                # A listening ttyd is still the wrong one if the session was
+                # renamed since it was spawned: it would attach by the old name.
+                if not _ttyd_is_listening() or ttyd_targets_other_session(expected):
                     _log.info("WS proxy: re-spawning ttyd for '%s'", expected)
                     await kill_ttyd()
                     await spawn_ttyd(expected)

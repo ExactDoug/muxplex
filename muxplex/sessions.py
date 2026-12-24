@@ -74,6 +74,28 @@ def update_session_cache(names: list[str], snapshots: dict[str, str]) -> None:
     _snapshots = snapshots
 
 
+def rename_session_cache(old_name: str, new_name: str) -> None:
+    """Move a renamed session's cached name, snapshot, cwd and times to *new_name*.
+
+    Every cache is keyed by session name, so without this the renamed session
+    has no thumbnail and no folder until the next poll cycle (up to 2 s): it
+    visibly drops into "(no folder)" and back.  Each cache is REBOUND, never
+    mutated, so a reader holding the previous dict keeps a consistent view.
+
+    The snapshot CHANGE keys are deliberately not carried over: a missing key
+    makes the next cycle capture, which is the safe direction.
+    """
+    global _session_list, _snapshots, _session_paths, _session_times
+
+    def moved(cache: dict) -> dict:
+        return {(new_name if k == old_name else k): v for k, v in cache.items()}
+
+    _session_list = [new_name if n == old_name else n for n in _session_list]
+    _snapshots = moved(_snapshots)
+    _session_paths = moved(_session_paths)
+    _session_times = moved(_session_times)
+
+
 def get_session_paths() -> dict[str, str]:
     """Return a copy of the cached session→cwd dict."""
     return dict(_session_paths)

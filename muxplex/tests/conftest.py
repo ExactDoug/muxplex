@@ -123,6 +123,17 @@ def reset_session_times(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def reset_ttyd_target(monkeypatch):
+    """Isolate the name ``spawn_ttyd()`` remembers for the running ttyd.
+
+    The WebSocket proxy respawns ttyd when that name is not the session being
+    attached.  Left over from another test, it would send a proxy test that does
+    not mock ``spawn_ttyd`` into starting a real ttyd.
+    """
+    monkeypatch.setattr("muxplex.ttyd._active_target", None)
+
+
+@pytest.fixture(autouse=True)
 def never_kill_a_real_server(request, monkeypatch):
     """Autouse: stop ``serve()`` from SIGTERMing the developer's running muxplex.
 

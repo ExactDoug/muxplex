@@ -7,6 +7,7 @@ let _fitAddon = null;
 let _ws = null;
 let _reconnectTimer = null;
 let _currentSession = null;
+let _currentRemoteId = '';    // federation ID of the open session; '' = local
 let _terminalGeneration = 0;  // invalidates old reconnect timers and fetch continuations
 let _vpHandler = null;
 let _fitFrame = null;   // pending handle for the single terminal-geometry owner
@@ -263,30 +264,29 @@ function _diagOn() {
 
 // ─── Forward declarations ─────────────────────────────────────────────────────
 
-function connectWebSocket(name, remoteId, connectionId) {
+function connectWebSocket(remoteId, connectionId) {
   // Every reconnect closure must belong to the terminal that created it.
   // _currentSession alone is insufficient: after a switch to B it is again
   // non-empty, so A's delayed reconnect could otherwise attach to B or A.
+  // The generation identifies the terminal; the NAME must not, because a rename
+  // changes it under a live connection (renameTerminalSession). Read
+  // _currentSession at the moment a request is made, never a captured copy.
   const generation = _terminalGeneration;
   function isCurrentTerminal() {
-    return generation === _terminalGeneration && _currentSession === name;
+    return generation === _terminalGeneration && _currentSession !== null;
   }
   // Always connect to the same origin — remote sessions route through the
   // federation proxy (ws://host/federation/{remoteId}/terminal/ws) so that
   // no cross-origin WebSocket connections are made from the browser.
   var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  var url;
+  var baseUrl;
   if (remoteId) {
     // Remote session via federation proxy — same origin, different path
-    url = proto + '//' + location.host + '/federation/' + remoteId + '/terminal/ws';
+    baseUrl = proto + '//' + location.host + '/federation/' + remoteId + '/terminal/ws';
   } else {
     // Local session: same origin
-    url = proto + '//' + location.host + '/terminal/ws';
+    baseUrl = proto + '//' + location.host + '/terminal/ws';
   }
-  // Every handshake (initial, retry, federated) carries the lease issued by
-  // the authoritative /connect. The server verifies it before opening ttyd.
-  url += '?expected_session=' + encodeURIComponent(name) +
-    '&connection_id=' + encodeURIComponent(connectionId || '');
   const reconnectOverlay = document.getElementById('reconnect-overlay');
   // Use module-level _encodePayload (hoisted above connectWebSocket)
   var encodePayload = _encodePayload;
@@ -325,6 +325,11 @@ function connectWebSocket(name, remoteId, connectionId) {
   // CONNECTING → send error → close → reconnect → infinite loop (Bug 2).
   function _connectWebSocket() {
     if (!isCurrentTerminal()) return;
+    // Every handshake (initial, retry, federated) carries the lease issued by
+    // the authoritative /connect. The server verifies it before opening ttyd.
+    const attachedAs = _currentSession;
+    const url = baseUrl + '?expected_session=' + encodeURIComponent(attachedAs) +
+      '&connection_id=' + encodeURIComponent(connectionId || '');
     // 'tty' subprotocol is REQUIRED — without it ttyd never starts the PTY.
     // Confirmed via raw Python WebSocket tests: ttyd accepts the TCP upgrade but
     // sits completely silent (no child process spawned) when subprotocol is omitted.
@@ -399,12 +404,16 @@ function connectWebSocket(name, remoteId, connectionId) {
 
     ws.addEventListener('close', function(e) {
       if (ws !== _ws || !isCurrentTerminal()) return; // ignore stale socket/session
-      if (e && e.code === 4404) {
+      // Both codes below judge the name this socket ASKED for. If the session was
+      // renamed while the handshake was in flight, they say nothing about it under
+      // its new name: fall through to an ordinary retry, which will use that name.
+      const renamedSince = attachedAs !== _currentSession;
+      if (e && e.code === 4404 && !renamedSince) {
         // The tmux session exited. A retry cannot revive that session.
         endTerminalSession('Session ended.');
         return;
       }
-      if (e && e.code === 4409) {
+      if (e && e.code === 4409 && !renamedSince) {
         // Rejected before attaching to ttyd. No retries can make an old lease
         // valid again after another browser changed the shared session.
         endTerminalSession('Session switched in another tab.');
@@ -459,12 +468,13 @@ function connectWebSocket(name, remoteId, connectionId) {
   function connect() {
     if (!isCurrentTerminal()) return;
     if (_reconnectAttempts >= 2) {
+      const requested = _currentSession;
       var connectPath;
       if (remoteId) {
         connectPath = '/api/federation/' + encodeURIComponent(remoteId) +
-          '/connect/' + encodeURIComponent(name);
+          '/connect/' + encodeURIComponent(requested);
       } else {
-        connectPath = '/api/sessions/' + encodeURIComponent(name) + '/connect';
+        connectPath = '/api/sessions/' + encodeURIComponent(requested) + '/connect';
       }
       // The backend must compare the originating ttyd lease before it
       // kills/spawns a process. Name/device checks alone cannot detect
@@ -477,6 +487,12 @@ function connectWebSocket(name, remoteId, connectionId) {
       })
         .then(function(res) {
           if (!isCurrentTerminal()) return null;
+          // Renamed while this POST was in flight: its 404/409 is about the old
+          // name, so it proves nothing. Reattach under the new one.
+          if (requested !== _currentSession) {
+            _scheduleSettle();
+            return null;
+          }
           // CAS rejected: some other tab has switched the shared ttyd. Do
           // not hijack it again with a retry.
           if (res && res.status === 409) {
@@ -808,6 +824,7 @@ function openTerminal(sessionName, remoteId, fontSize, connectionId) {
   // Null _currentSession first so any in-flight close handler on the old WS won't
   // schedule a reconnect (it checks `if (!_currentSession) return;`).
   _currentSession = null;
+  _currentRemoteId = '';
   _reconnectAttempts = 0; // reset backoff on new session open
   hideSessionEndedOverlay(); // clear any "Session ended." state from a prior session
 
@@ -824,6 +841,7 @@ function openTerminal(sessionName, remoteId, fontSize, connectionId) {
   }
 
   _currentSession = sessionName;
+  _currentRemoteId = remoteId ? String(remoteId) : '';
 
   const container = document.getElementById('terminal-container');
   if (!container) {
@@ -997,7 +1015,7 @@ function openTerminal(sessionName, remoteId, fontSize, connectionId) {
     newPrev.addEventListener('click', _searchPrev);
   }
 
-  connectWebSocket(sessionName, remoteId, connectionId);
+  connectWebSocket(remoteId, connectionId);
   initVisualViewport(); /* defined in Task 14 */
 }
 
@@ -1042,9 +1060,29 @@ function closeTerminal() {
   _reconnectAttempts = 0; // reset backoff on intentional close
 }
 
+/**
+ * Follow a rename of the open LOCAL session without touching the connection.
+ *
+ * The ttyd attach survives a tmux rename, so the live WebSocket and xterm stay
+ * exactly as they are; only the name used by the NEXT reconnect changes. Without
+ * this, the first network drop after a rename asks the server for the old name,
+ * gets "not found", and shows "Session ended." over a session that is fine.
+ *
+ * Guarded by identity: a slow rename response must not relabel a terminal the
+ * user has since switched, nor a remote session that shares the local one's name.
+ * @returns {boolean} true when the open terminal was the renamed session
+ */
+function renameTerminalSession(oldName, newName) {
+  if (!newName || _currentRemoteId || _currentSession === null || _currentSession !== oldName) return false;
+  _currentSession = newName;
+  return true;
+}
+
 // ─── Expose to app.js ─────────────────────────────────────────────────────────
 window._openTerminal = openTerminal;
 window._closeTerminal = closeTerminal;
+window._renameTerminalSession = renameTerminalSession;
+window._focusTerminal = function() { if (_term) _term.focus(); };
 window._openSearch = _openSearch;
 window._closeSearch = _closeSearch;
 

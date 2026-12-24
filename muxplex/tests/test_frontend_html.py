@@ -1629,3 +1629,20 @@ def test_kill_session_command_label() -> None:
         "Settings Commands tab must not use 'Delete session command' — "
         "rename to 'Kill session command' to match the flyout"
     )
+
+
+def test_html_sidebar_pin_button() -> None:
+    """A toggle: constant label, state in aria-pressed (#33)."""
+    btn = _SOUP.find(id="sidebar-pin-btn")
+    assert btn is not None and btn.name == "button"
+    assert btn.get("aria-pressed") == "false"
+    assert btn.get("aria-label")
+    assert btn.find_parent(id="session-sidebar") is not None
+
+
+def test_html_phone_rename_slot_follows_the_session_name() -> None:
+    """Phones have no pill strip, so the header needs its own rename control (#32)."""
+    name = _SOUP.find(id="expanded-session-name")
+    slot = _SOUP.find(id="expanded-header-rename")
+    assert name is not None and slot is not None
+    assert name.find_next_sibling() is slot

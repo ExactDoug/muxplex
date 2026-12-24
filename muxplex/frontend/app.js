@@ -406,9 +406,16 @@ async function reconcileViewingSession(viewing) {
     // Never adopt a session without a server-issued ttyd attachment lease:
     // that would allow a legacy session-agnostic WebSocket to hit the wrong chat.
     if (!serverName || !serverLease) return;
-    if (serverName === _viewingSession && serverRid === (_viewingRemoteId || '') &&
-        _lastCommittedNavigation &&
-        _lastCommittedNavigation.connectionId === serverLease) return;
+    var sameLease = !!_lastCommittedNavigation &&
+        _lastCommittedNavigation.connectionId === serverLease;
+    if (sameLease && serverRid === (_viewingRemoteId || '')) {
+      if (serverName === _viewingSession) return;
+      // Every new attach issues a new lease, so the SAME lease under another name
+      // is this very terminal, renamed in another browser. Relabel it in place:
+      // re-opening would drop a healthy connection and redraw the screen.
+      // (Unless the terminal already gave up on the old name: then do re-open.)
+      if (serverRid === '' && _applySessionRename(_viewingSession, serverName)) return;
+    }
     await openSession(serverName, {
       remoteId: serverRid, connectionId: serverLease,
       skipAnimation: true, reconcileOnly: true
@@ -1081,6 +1088,122 @@ function _resolveActiveView(activeView, views, autoViews) {
 }
 
 /**
+ * The sidebar as a flat list of render items: headings and session cards. Pure.
+ *
+ * Sessions are grouped by project folder with the header strip's own grouping
+ * (buildStripFolderGroups: same folder identity, most recently used first, one-
+ * session folders included), then a "(no folder)" group last (#34). Differences
+ * from the strip are deliberate: this lists only what the selected view shows,
+ * and each session appears exactly once.
+ *
+ * With several devices the folders sit under their device, so two machines' same-
+ * named folders are never merged. With "Directory auto-views" off there are no
+ * folder groups and the list is flat, as in the strip.
+ *
+ * Keys are stable across polls and reorders. Heading keys start with \u0001,
+ * which no session key can (tmux does not allow control characters in names).
+ *
+ * @param {object[]} visible - sessions already filtered by the active view
+ * @param {object|null} settings
+ * @returns {Array<{key:string, session?:object, device?:string, folder?:string, nested?:boolean}>}
+ *   an item is a card (`session`), a device heading, or a folder heading;
+ *   `folder: null` is "(no folder)"
+ */
+function buildSidebarItems(visible, settings) {
+  var multi = !!(settings && settings.multi_device_enabled);
+  var devices = new Map();
+  visible.forEach(function (s) {
+    var name = multi ? (s.deviceName || 'Unknown') : '';
+    var id = multi ? (s.remoteId != null ? String(s.remoteId) : '') + '\u0000' + name : '';
+    if (!devices.has(id)) devices.set(id, { name: name, sessions: [] });
+    devices.get(id).sessions.push(s);
+  });
+
+  var items = [];
+  function addCard(s) { items.push({ key: _renderNodeKey(s), session: s }); }
+  devices.forEach(function (dev, id) {
+    if (multi) items.push({ key: '\u0001device\u0000' + id, device: dev.name });
+    var groups = buildStripFolderGroups(dev.sessions, settings);
+    groups.forEach(function (g) {
+      items.push({ key: '\u0001folder\u0000' + id + '\u0000' + g.name, folder: g.name, nested: multi });
+      g.sessions.forEach(addCard);
+    });
+    var rest = groups.length ? dev.sessions.filter(function (s) { return !sessionGroupKey(s); }) : dev.sessions;
+    if (groups.length && rest.length) {
+      items.push({ key: '\u0001nofolder\u0000' + id, folder: null, nested: multi });
+    }
+    rest.forEach(addCard);
+  });
+  return items;
+}
+
+/** HTML for one buildSidebarItems() heading (always one top-level node). */
+function _sidebarHeadingHTML(item) {
+  if (item.device != null) return '<h4 class="sidebar-device-header">' + escapeHtml(item.device) + '</h4>';
+  var tag = item.nested ? 'h5' : 'h4';
+  if (item.folder === null) return '<' + tag + ' class="sidebar-folder-header">(no folder)</' + tag + '>';
+  return '<' + tag + ' class="sidebar-folder-header" title="' + escapeHtml(item.folder) + '">' +
+    '<span aria-hidden="true">📁 </span>' + escapeHtml(item.folder) + '</' + tag + '>';
+}
+
+/**
+ * Run `write()`, which may reorder or replace the sidebar's cards, without
+ * losing the user's place:
+ * - scroll: a scrolled list keeps the same card at the same height. Opening a
+ *   session moves its folder to the top, which would push everything else down.
+ *   At the very top it stays there, so the folder just used is what shows.
+ * - focus: a replaced or moved card loses keyboard focus, so it is given back.
+ * Layout is only read when the list is scrolled and its order changed.
+ */
+function _keepSidebarPlace(list, items, write) {
+  var order = items.map(function (it) { return it.key; }).join('\u0002');
+  var reordered = list._mxOrder !== order;
+  list._mxOrder = order;
+
+  var active = document.activeElement;
+  var focused = active && active !== list && list.contains && list.contains(active) ? active : null;
+  var focusedCard = focused && focused.closest('[data-session-key]');
+  var focusKey = focusedCard && focusedCard._mxKey;
+  var onOptions = !!focused && focused !== focusedCard;
+
+  var top = list.scrollTop || 0;
+  var before = [];
+  if (reordered && top > 0) {
+    // The folder now first is the one that moved: anchoring to it would follow it.
+    var moved = {};
+    var headings = 0;
+    for (var i = 0; i < items.length && headings < 2; i++) {
+      if (items[i].folder !== undefined) headings++;
+      if (headings < 2) moved[items[i].key] = true;
+    }
+    for (var n = 0; n < list.children.length; n++) {
+      var node = list.children[n];
+      if (node._mxKey == null || moved[node._mxKey]) continue;
+      if (node.offsetTop + node.offsetHeight <= list.offsetTop + top) continue;
+      before.push({ key: node._mxKey, y: node.offsetTop });
+    }
+  }
+
+  write();
+
+  if (before.length || focusKey) {
+    var byKey = {};
+    for (var k = 0; k < list.children.length; k++) byKey[list.children[k]._mxKey] = list.children[k];
+    for (var a = 0; a < before.length; a++) {
+      var now = byKey[before[a].key];
+      if (!now) continue; // that session ended; use the next card down
+      list.scrollTop = top + (now.offsetTop - before[a].y);
+      break;
+    }
+    var card = focusKey && byKey[focusKey];
+    if (card && document.activeElement !== focused) {
+      var target = onOptions ? card.querySelector('.tile-options-btn') : card;
+      if (target) target.focus({ preventScroll: true });
+    }
+  }
+}
+
+/**
  * Render the session sidebar list. Only renders in fullscreen view.
  * Shows empty state when no sessions exist.
  * Click activation is delegated on #sidebar-list (bindStaticEventListeners).
@@ -1108,46 +1231,34 @@ function renderSidebar(sessions, currentSession, currentRemoteId) {
   }
   list._mxEmpty = false;
 
-  var sbEpoch = _renderSettingsEpoch(isMobile());
+  const items = buildSidebarItems(visible, _serverSettings);
+  function itemHTML(item) {
+    return item.session ? buildSidebarHTML(item.session, currentSession, currentRemoteId) : _sidebarHeadingHTML(item);
+  }
 
-  // Per-card keyed reconciliation, FLAT path only (same scope limit as the grid): the
-  // multi-device path interleaves <h4> device headers with cards, which would need the
-  // headers keyed too.  Signature includes currentSession/currentRemoteId because
-  // `sidebar-item--active` is baked into the card's class string.
-  if (!(_serverSettings && _serverSettings.multi_device_enabled) && _canReconcile(list)) {
-    _reconcileKeyedList(
-      list,
-      visible,
-      _renderNodeKey,
-      function(session) { return _sidebarSignature(session, sbEpoch, currentSession, currentRemoteId); },
-      function(session) { return buildSidebarHTML(session, currentSession, currentRemoteId); },
-      ''
-    );
+  if (!_canReconcile(list)) {
+    list.innerHTML = items.map(itemHTML).join('');
+    list._mxTrailing = undefined;
     return;
   }
 
-  let html = '';
-
-  if (_serverSettings && _serverSettings.multi_device_enabled) {
-    // Group sessions by deviceName when multi_device_enabled
-    const groups = new Map();
-    for (const session of visible) {
-      const deviceName = session.deviceName || 'Unknown';
-      if (!groups.has(deviceName)) groups.set(deviceName, []);
-      groups.get(deviceName).push(session);
-    }
-
-    for (const [deviceName, deviceSessions] of groups) {
-      html += `<h4 class="sidebar-device-header">${escapeHtml(deviceName)}</h4>`;
-      html += deviceSessions.map((session) => buildSidebarHTML(session, currentSession, currentRemoteId)).join('');
-    }
-  } else {
-    // Single source: flat list with no device headers
-    html = visible.map((session) => buildSidebarHTML(session, currentSession, currentRemoteId)).join('');
-  }
-
-  list.innerHTML = html;
-  list._mxTrailing = undefined;
+  // Keyed reconciliation, one node per item: only cards whose content changed are
+  // rebuilt, so a poll never replaces the whole list.  The card signature includes
+  // currentSession/currentRemoteId because `sidebar-item--active` is baked into the
+  // card's class string; a heading's content is fully described by its key.
+  var sbEpoch = _renderSettingsEpoch(isMobile());
+  _keepSidebarPlace(list, items, function () {
+    _reconcileKeyedList(
+      list,
+      items,
+      function (item) { return item.key; },
+      function (item) {
+        return item.session ? _sidebarSignature(item.session, sbEpoch, currentSession, currentRemoteId) : 'heading';
+      },
+      itemHTML,
+      ''
+    );
+  });
 
   // Click activation is delegated once on #sidebar-list in
   // bindStaticEventListeners (contract #3) — items are re-rendered every poll,
@@ -1156,17 +1267,95 @@ function renderSidebar(sessions, currentSession, currentRemoteId) {
 
 const SIDEBAR_NARROW_THRESHOLD = 960;
 
+// ── Pinned sidebar (#33) ──
+// A pinned sidebar stays open through session switches and clicks in the
+// terminal, and always sits BESIDE the terminal: below 960px, where an unpinned
+// one floats over it, the pin puts it back in the row (CSS, .sidebar--pinned).
+// Below MOBILE_THRESHOLD there is no room for both, so the pin is ignored there.
+//
+// The pin is stored per BROWSER, not in server settings like sidebarOpen: those
+// are shared by every screen that opens this server (and synced to peers), and a
+// tablet and a wide monitor should not overrule each other's layout.
+//
+// Nothing here resizes the terminal. Its ResizeObserver sees the new width and
+// refits (terminal.js is the only owner of terminal geometry, contract #11).
+const SIDEBAR_PIN_KEY = 'muxplex.sidebarPinned';
+let _sidebarPinned = null; // null until first read
+
+function _isSidebarPinned() {
+  if (_sidebarPinned === null) {
+    try { _sidebarPinned = localStorage.getItem(SIDEBAR_PIN_KEY) === '1'; } catch (_) { _sidebarPinned = false; }
+  }
+  return _sidebarPinned;
+}
+
+function _setSidebarPinned(pinned) {
+  _sidebarPinned = pinned;
+  // Blocked storage still pins for the life of this page
+  try { localStorage.setItem(SIDEBAR_PIN_KEY, pinned ? '1' : '0'); } catch (_) { /* ok */ }
+}
+
+/** Is the pin on AND is this window wide enough for it? */
+function _isSidebarPinActive() {
+  return _isSidebarPinned() && window.innerWidth >= MOBILE_THRESHOLD;
+}
+
+/** Reflect the pin in the sidebar's class and the pin button's state. */
+function _renderSidebarPin() {
+  var active = _isSidebarPinActive();
+  var sidebar = $('session-sidebar');
+  if (sidebar) {
+    if (active) sidebar.classList.add('sidebar--pinned');
+    else sidebar.classList.remove('sidebar--pinned');
+  }
+  var btn = $('sidebar-pin-btn');
+  if (btn && btn.setAttribute) {
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    btn.title = active ? 'Unpin session list' : 'Pin session list open';
+  }
+}
+
+/** Pin button: toggles the pin. Either way the list stays open. */
+function toggleSidebarPin() {
+  _setSidebarPinned(!_isSidebarPinned());
+  _renderSidebarPin();
+  // While pinned, sidebarOpen may have been saved as closed from another screen;
+  // unpinning must not make the next session switch close the list.
+  if (!_sidebarPinned && _serverSettings && _serverSettings.sidebarOpen !== true) {
+    _serverSettings.sidebarOpen = true;
+    patchServerSetting('sidebarOpen', true);
+  }
+}
+
+/**
+ * On window resize: apply or drop the pin when the window crosses the width it
+ * needs. Dropping it closes the list, which would otherwise cover the terminal
+ * of a phone just turned upright; turning it back brings the list back.
+ */
+function _syncSidebarPinToWidth() {
+  var sidebar = $('session-sidebar');
+  if (!sidebar) return;
+  var active = _isSidebarPinActive();
+  if (active === sidebar.classList.contains('sidebar--pinned')) return;
+  if (active) sidebar.classList.remove('sidebar--collapsed');
+  else sidebar.classList.add('sidebar--collapsed');
+  _renderSidebarPin();
+}
+
 /**
  * Initialise sidebar open/closed state on page load.
- * Reads sidebarOpen from _serverSettings cache.
- * Defaults to open on wide screens (innerWidth >= 960) when no stored value.
- * Applies sidebar--collapsed class accordingly and persists the initial state.
+ * An active pin means open. Otherwise reads sidebarOpen from _serverSettings
+ * cache, defaulting to open on wide screens (innerWidth >= 960) when no stored
+ * value. Applies sidebar--collapsed class accordingly and persists the initial
+ * state.
  */
 function initSidebar() {
   var stored = _serverSettings ? _serverSettings.sidebarOpen : null;
   var isOpen;
 
-  if (stored !== null && stored !== undefined) {
+  if (_isSidebarPinActive()) {
+    isOpen = true; // sidebarOpen is left alone: another screen may be using it
+  } else if (stored !== null && stored !== undefined) {
     isOpen = !!stored;
   } else {
     isOpen = window.innerWidth >= SIDEBAR_NARROW_THRESHOLD;
@@ -1183,12 +1372,15 @@ function initSidebar() {
       sidebar.classList.add('sidebar--collapsed');
     }
   }
+  _renderSidebarPin();
 }
 
 /**
  * Toggle the sidebar open/closed state.
  * Derives current state from DOM class, inverts it, persists to server,
  * applies sidebar--collapsed class, and updates the collapse button text.
+ * Closing a pinned sidebar also unpins it, or the next session switch would
+ * open it again.
  * Button shows ‹ when open, › when closed.
  */
 function toggleSidebar() {
@@ -1202,6 +1394,10 @@ function toggleSidebar() {
     sidebar.classList.remove('sidebar--collapsed');
   } else {
     sidebar.classList.add('sidebar--collapsed');
+    if (_isSidebarPinActive()) {
+      _setSidebarPinned(false);
+      _renderSidebarPin();
+    }
   }
 
   if (_serverSettings) _serverSettings.sidebarOpen = isOpen;
@@ -1217,6 +1413,7 @@ function toggleSidebar() {
  * Returns early without collapsing if:
  *   - the screen is wide enough that the sidebar is not in overlay mode (>= 960px)
  *   - the sidebar element is missing
+ *   - the sidebar is pinned
  *   - the sidebar is already collapsed
  */
 function bindSidebarClickAway() {
@@ -1224,6 +1421,7 @@ function bindSidebarClickAway() {
   if (!container) return;
   container.addEventListener('click', function() {
     if (window.innerWidth >= SIDEBAR_NARROW_THRESHOLD) return;
+    if (_isSidebarPinActive()) return;
     var sidebar = $('session-sidebar');
     if (!sidebar) return;
     if (sidebar.classList.contains('sidebar--collapsed')) return;
@@ -3688,7 +3886,10 @@ function updateFaviconBadge() {
  * Format: "(N) hostname - muxplex" when N sessions have unseen bells, otherwise
  * "hostname - muxplex". Hostname is device_name from server settings, falling back
  * to location.hostname so even unconfigured installs show something useful.
- * Call from pollSessions() on every tick, and whenever server settings change.
+ * While a session is open its name is appended — "hostname - muxplex - timebot"
+ * (#44) — so several muxplex tabs can be told apart.
+ * Call from pollSessions() on every tick, whenever server settings change, and
+ * whenever _viewingSession changes (open, close, rename).
  */
 function updatePageTitle() {
   var hostname = (_serverSettings && _serverSettings.device_name) ||
@@ -3699,7 +3900,8 @@ function updatePageTitle() {
     return s.bell && s.bell.unseen_count > 0;
   }).length;
   var prefix = count > 0 ? '(' + count + ') ' : '';
-  document.title = prefix + hostname + ' - muxplex';
+  var suffix = _viewingSession ? ' - ' + _viewingSession : '';
+  document.title = prefix + hostname + ' - muxplex' + suffix;
 }
 
 // ─── Session open / close ────────────────────────────────────────────────────
@@ -3800,8 +4002,8 @@ async function openSession(name, opts = {}) {
 
   initSidebar();
   renderSidebar(_currentSessions, name, remoteId);
-  const nameEl = $('expanded-session-name');
-  if (nameEl) nameEl.textContent = name;
+  _syncViewedSessionLabel();
+  updatePageTitle();
   renderExpandedHeaderPills();
 
   // The grid animation is visual only. A superseded animation must never
@@ -3880,7 +4082,12 @@ async function openSession(name, opts = {}) {
         }
         // Record even a superseded response: a queued Back may need to close
         // this connection after a later, not-yet-started intent was canceled.
-        _lastCommittedNavigation = { name: name, remoteId: remoteId, connectionId: lease };
+        // (While this intent is still current, _viewingSession IS this session,
+        // under its new name if it was renamed during the request.)
+        _lastCommittedNavigation = {
+          name: navId === _navigationSeq ? _viewingSession : name,
+          remoteId: remoteId, connectionId: lease
+        };
         return lease;
       });
       if (!connected || navId !== _navigationSeq) return;
@@ -3907,7 +4114,8 @@ async function openSession(name, opts = {}) {
   if (navId !== _navigationSeq || _viewMode !== 'fullscreen') return;
   // /connect has completed and the server's active identity is authoritative.
   if (window._openTerminal) {
-    window._openTerminal(name, remoteId, getDisplaySettings().fontSize, connectionId);
+    // _viewingSession, not `name`: a rename may have landed while connecting.
+    window._openTerminal(_viewingSession, remoteId, getDisplaySettings().fontSize, connectionId);
   }
 }
 
@@ -3921,6 +4129,7 @@ function closeSession(opts = {}) {
   _pendingNavigationId = 0;
   _viewMode = 'grid';
   _viewingSession = null;
+  updatePageTitle();
   renderExpandedHeaderPills();
 
   if (window._closeTerminal) window._closeTerminal();
@@ -4386,13 +4595,28 @@ function _epBellHTML(s) {
   return '<span class="nav-pill__bell" aria-hidden="true"></span>';
 }
 
-/** Session pill HTML (inline strip). */
+/** Rename (✎) button for a LOCAL session. The name is in the label because a
+ *  strip or menu holds many of these. */
+function _epRenameButtonHTML(name, cls) {
+  var label = escapeHtml('Rename ' + name);
+  return '<button class="' + cls + '" data-rename="1" data-session="' + escapeHtml(name) +
+    '" data-remote-id="" title="' + label + '" aria-label="' + label + '">✎</button>';
+}
+
+/** Session pill HTML (inline strip). A local session gets a Rename (✎) button
+ *  joined to its pill (#32). The two are SIBLINGS inside one wrapper: nested
+ *  buttons are invalid, and _epMeasureWidth measures the first element, so the
+ *  wrapper is what makes the strip layout count both. Remote sessions cannot be
+ *  renamed and stay a bare pill. */
 function _epSessionPillHTML(s, isCurrent) {
   var cls = 'nav-pill nav-pill--session' + (isCurrent ? ' nav-pill--current' : '');
   var title = s.name + (s.deviceName ? ' — ' + s.deviceName : '');
-  return '<button class="' + cls + '" data-session="' + escapeHtml(s.name) +
+  var pill = '<button class="' + cls + '" data-session="' + escapeHtml(s.name) +
     '" data-remote-id="' + escapeHtml(s.remoteId) + '" title="' + escapeHtml(title) + '">' +
-    escapeHtml(s.name) + _epBellHTML(s) + '</button>';
+    '<span class="nav-pill__name">' + escapeHtml(s.name) + '</span>' + _epBellHTML(s) + '</button>';
+  if (s.remoteId) return pill;
+  return '<span class="nav-pill-group' + (isCurrent ? ' nav-pill-group--current' : '') + '">' +
+    pill + _epRenameButtonHTML(s.name, 'nav-pill__rename') + '</span>';
 }
 
 /** Display label for a strip group — every view-group pill carries a leading
@@ -4425,9 +4649,8 @@ function _epMenuItemHTML(s) {
     escapeHtml(s.name) + '" data-remote-id="' + escapeHtml(s.remoteId) + '">' +
     escapeHtml(s.name) + badge + _epBellHTML(s) + '</button>';
   if (s.remoteId) return openBtn;  // remote sessions: open only, no rename
-  var renameBtn = '<button class="ep-menu-row__rename" data-rename="1" data-session="' +
-    escapeHtml(s.name) + '" data-remote-id="" title="Rename session" aria-label="Rename session">✎</button>';
-  return '<div class="ep-menu-row">' + openBtn + renameBtn + '</div>';
+  return '<div class="ep-menu-row">' + openBtn +
+    _epRenameButtonHTML(s.name, 'ep-menu-row__rename') + '</div>';
 }
 
 /**
@@ -4454,6 +4677,9 @@ function _epMeasureWidth(html) {
   _pillMeasureEl.innerHTML = html;
   var el = _pillMeasureEl.firstElementChild;
   var w = (el && el.offsetWidth) || 0;
+  // Never cache 0: below 600px the strip's CSS is display:none, so everything
+  // measures 0. Cached, a phone turned sideways would lay out with those widths.
+  if (!w) return 0;
   if (_pillWidthCacheSize >= PILL_WIDTH_CACHE_MAX) {
     _pillWidthCache = {};
     _pillWidthCacheSize = 0;
@@ -4498,6 +4724,7 @@ function _epPillRoots() {
 // Never turn a press on A into a click on B merely because B now occupies the
 // same pixel. Keyboard-initiated clicks (detail === 0) are unaffected.
 let _epPointerIdentity = null;
+let _epPointerType = '';  // 'mouse' | 'touch' | 'pen' of the last press on a pill/menu host
 function _epActionIdentity(target) {
   var el = target && target.closest && target.closest('[data-rename], [data-session], [data-pill-menu], [data-sub-key]');
   if (!el || !el.dataset) return '';
@@ -4510,6 +4737,7 @@ function _epActionIdentity(target) {
 }
 function _epRecordPointerDown(e) {
   if (e.button != null && e.button !== 0) return;
+  _epPointerType = e.pointerType || '';
   _epPointerIdentity = _epActionIdentity(e.target);
 }
 function _epClickMatchesPointer(e) {
@@ -4968,19 +5196,52 @@ function _epSubRowHover(e) {
 }
 
 /**
+ * Rename (✎) clicks in the terminal header: on a pill, on a dropdown/submenu
+ * row, or on the phone header's own button. Returns true when `e` was one, so
+ * the caller never also switches session.
+ */
+function _epHandleRenameClick(e) {
+  var btn = e.target.closest && e.target.closest('[data-rename]');
+  if (!btn) return false;
+  var menuKey = _expandedPillMenuFor; // the row is gone once the menu closes
+  var rect = btn.getBoundingClientRect ? btn.getBoundingClientRect() : null;
+  _openRenameSessionInput(btn.dataset.session, btn.dataset.remoteId || '', {
+    left: rect ? rect.left : 0,
+    // Keyboard users go back to the control they came from. After a mouse click
+    // the terminal gets the keys instead: left on ✎, the next Space typed would
+    // reopen the input and overwrite the name. A touch focuses nothing, since
+    // focusing the terminal would raise the on-screen keyboard.
+    restoreFocus: function (name) {
+      if (e.detail === 0) _epFocusRenameControl(name, menuKey);
+      else if (_epPointerType === 'mouse' && window._focusTerminal) window._focusTerminal();
+    },
+  });
+  _epCloseMenu();
+  return true;
+}
+
+/** Focus the visible ✎ for a local session, or the pill whose menu holds it. */
+function _epFocusRenameControl(name, menuKey) {
+  var roots = _epPillRoots().concat([$('expanded-header-rename')]);
+  for (var r = 0; r < roots.length; r++) {
+    if (!roots[r] || typeof roots[r].querySelectorAll !== 'function') continue;
+    var btns = roots[r].querySelectorAll('[data-rename]');
+    for (var i = 0; i < btns.length; i++) {
+      // offsetParent is null when the strip (or the phone button) is not shown
+      if (btns[i].dataset.session === name && btns[i].offsetParent !== null) { btns[i].focus(); return; }
+    }
+  }
+  var pill = menuKey ? _epFindPill(menuKey) : null;
+  if (pill && typeof pill.focus === 'function') pill.focus();
+}
+
+/**
  * Session clicks inside either menu root (#expanded-pill-menu and
  * #expanded-pill-submenu) — open the session, or Rename (✎) a local one.
  * Returns true when it handled the event.
  */
 function _epHandleMenuSessionClick(e) {
-  var renameBtn = e.target.closest && e.target.closest('[data-rename]');
-  if (renameBtn) {
-    var rName = renameBtn.dataset.session;
-    var rRid = renameBtn.dataset.remoteId || '';
-    _epCloseMenu();
-    _openRenameSessionInput(rName, rRid);
-    return true;
-  }
+  if (_epHandleRenameClick(e)) return true;
   var item = e.target.closest && e.target.closest('[data-session]');
   if (!item) return false;
   var itemRid = item.dataset.remoteId || '';
@@ -6676,6 +6937,64 @@ function _applyRenameToLocalSettings(oldName, newName) {
   }
 }
 
+/** Show the open session's name in the phone header, with a Rename (✎) button
+ *  for a local session. (The pill strip replaces both from 600px up.) */
+function _syncViewedSessionLabel() {
+  var nameEl = $('expanded-session-name');
+  if (nameEl) nameEl.textContent = _viewingSession || '';
+  var pillLabel = $('session-pill-label');
+  if (pillLabel) pillLabel.textContent = _viewingSession || '';
+  var renameHost = $('expanded-header-rename');
+  if (renameHost) {
+    renameHost.innerHTML = _viewingSession && !_viewingRemoteId
+      ? _epRenameButtonHTML(_viewingSession, 'header-btn expanded-rename-btn') : '';
+  }
+}
+
+/**
+ * Apply a completed LOCAL rename to everything this tab holds by name: saved
+ * view/hidden keys, the session list and, when it is the open session, the
+ * header, page title, Back's disconnect target and the terminal's reconnect
+ * target. The live connection is not touched.
+ *
+ * Identity-guarded: a late response must not relabel a session opened since,
+ * nor a remote session that shares the name.
+ * @param {string} oldName
+ * @param {string} newName
+ * @returns {boolean} true when an open terminal followed the rename
+ */
+function _applySessionRename(oldName, newName) {
+  var terminalFollowed = false;
+  _applyRenameToLocalSettings(oldName, newName);
+  _currentSessions = (_currentSessions || []).map(function (s) {
+    if (s.name !== oldName || s.remoteId) return s;
+    var key = s.sessionKey;
+    // "<device_id>:<name>" — keep whatever prefix the server used
+    if (key && key.slice(-oldName.length) === oldName) key = key.slice(0, -oldName.length) + newName;
+    return Object.assign({}, s, { name: newName, sessionKey: key });
+  });
+
+  if (_lastCommittedNavigation && !_lastCommittedNavigation.remoteId &&
+      _lastCommittedNavigation.name === oldName) {
+    _lastCommittedNavigation = Object.assign({}, _lastCommittedNavigation, { name: newName });
+  }
+  if (_viewingSession === oldName && !_viewingRemoteId) {
+    _viewingSession = newName;
+    // A poll already in flight still carries the old name. Give it the same
+    // grace as a local open, so reconcile can't rename the session back.
+    _lastLocalOpenAt = Date.now();
+    _syncViewedSessionLabel();
+    terminalFollowed = !!(window._renameTerminalSession && window._renameTerminalSession(oldName, newName));
+  }
+
+  renderGrid(_currentSessions);
+  renderSidebar(_currentSessions, _viewingSession, _viewingRemoteId);
+  renderExpandedHeaderPills();
+  updateSessionPill(_currentSessions);
+  updatePageTitle();
+  return terminalFollowed;
+}
+
 /**
  * Rename a local tmux session via POST /api/sessions/{old}/rename, then mirror
  * the cascade locally and refresh. Remote sessions are out of scope in v0.9
@@ -6683,7 +7002,8 @@ function _applyRenameToLocalSettings(oldName, newName) {
  * @param {string} oldName
  * @param {string} [remoteId] - non-empty = remote (rejected with a toast)
  * @param {string} newName
- * @returns {Promise<void>}
+ * @returns {Promise<string|undefined>} the session's new name, or undefined when
+ *   nothing was renamed (rejected, failed, or unchanged)
  */
 function renameSession(oldName, remoteId, newName) {
   newName = (newName || '').trim();
@@ -6693,16 +7013,9 @@ function renameSession(oldName, remoteId, newName) {
     .then(function (res) { return res.json(); })
     .then(function (data) {
       var finalName = (data && data.name) || newName;
-      _applyRenameToLocalSettings(oldName, finalName);
-      // Keep the active-session view in sync if we renamed the one we're viewing
-      // (the existing ttyd attach survives the tmux rename — no reconnect needed).
-      if (_viewingSession === oldName && (_viewingRemoteId || '') === '') {
-        _viewingSession = finalName;
-        var nameEl = $('expanded-session-name');
-        if (nameEl) nameEl.textContent = finalName;
-      }
+      _applySessionRename(oldName, finalName);
       showToast('Renamed to ‘' + finalName + '’');
-      return pollSessions();
+      return pollSessions().then(function () { return finalName; });
     })
     .catch(function (err) {
       showToast(err && err.status === 400 ? 'Invalid session name' : ((err && err.message) || 'Failed to rename session'));
@@ -6710,13 +7023,18 @@ function renameSession(oldName, remoteId, newName) {
 }
 
 /**
- * Show a centered inline input to rename a session — Enter commits, Escape
- * cancels, blur commits if changed (mirrors the View inline-rename UX). Reuses
- * the FAB overlay + new-session-input styling. Local sessions only.
+ * Show an inline input to rename a session — Enter commits, Escape cancels,
+ * blur commits if changed (mirrors the View inline-rename UX). Reuses the FAB
+ * overlay + new-session-input styling. Local sessions only.
  * @param {string} oldName
  * @param {string} [remoteId]
+ * @param {object} [opts] - given when opened from the terminal header
+ * @param {number} opts.left - x of the ✎; the input opens under the header there
+ *   (never at the bottom, where a phone's keyboard would cover it)
+ * @param {function(string)} opts.restoreFocus - called with the session's name
+ *   once the input is gone, unless the user has focused something else
  */
-function _openRenameSessionInput(oldName, remoteId) {
+function _openRenameSessionInput(oldName, remoteId, opts) {
   if (remoteId) { showToast('Renaming remote sessions isn’t supported yet'); return; }
   if (document.querySelector('.fab-input-overlay')) return;
 
@@ -6726,28 +7044,48 @@ function _openRenameSessionInput(oldName, remoteId) {
   input.type = 'text';
   input.className = 'new-session-input';
   input.value = oldName;
-  input.setAttribute('aria-label', 'Rename session');
+  input.setAttribute('aria-label', 'New name for ' + oldName);
   overlay.appendChild(input);
   document.body.appendChild(overlay);
+  var header = opts && document.querySelector('.expanded-header');
+  if (header) {
+    overlay.classList.add('fab-input-overlay--header');
+    overlay.style.top = (header.getBoundingClientRect().bottom + 6) + 'px';
+    overlay.style.left = Math.max(8, Math.min(opts.left, window.innerWidth - overlay.offsetWidth - 8)) + 'px';
+  }
   input.focus();
   input.select();
 
   var done = false;
   function cleanup() { if (overlay.parentNode) overlay.parentNode.removeChild(overlay); }
+  function restoreFocus(name) {
+    var ae = document.activeElement;
+    if (opts && opts.restoreFocus && (!ae || ae === document.body)) opts.restoreFocus(name);
+  }
+  function close() { done = true; cleanup(); restoreFocus(oldName); }
   function commit() {
     if (done) return;
     var newName = input.value.trim();
-    if (!newName || newName === oldName) { done = true; cleanup(); return; }
-    var existing = (_currentSessions || []).map(function (s) { return s.name; });
+    if (!newName || newName === oldName) { close(); return; }
+    // Names are unique per device: a remote session may share a local one's.
+    var existing = (_currentSessions || [])
+      .filter(function (s) { return !s.remoteId; })
+      .map(function (s) { return s.name; });
     var errMsg = _validateSessionNameClient(newName, existing);
     if (errMsg) { showToast(errMsg); input.focus(); return; }
-    done = true;
-    cleanup();
-    renameSession(oldName, remoteId || '', newName);
+    close();
+    renameSession(oldName, remoteId || '', newName).then(function (renamedTo) {
+      // The rename re-rendered the control that close() just focused
+      restoreFocus(renamedTo || oldName);
+    });
   }
   input.addEventListener('keydown', function (e) {
     if (e.key === 'Enter') { e.preventDefault(); commit(); }
-    else if (e.key === 'Escape') { done = true; cleanup(); }
+    else if (e.key === 'Escape') {
+      // Stops here: handleGlobalKeydown would otherwise also leave the terminal.
+      e.stopPropagation();
+      close();
+    }
   });
   input.addEventListener('blur', function () {
     setTimeout(function () {
@@ -6878,6 +7216,7 @@ function bindStaticEventListeners() {
   // Other Sessions pill lives in its own host outside the scrolling strip.
   function onPillHostClick(e) {
     if (!_epClickMatchesPointer(e)) return;
+    if (_epHandleRenameClick(e)) return; // before [data-session]: ✎ carries one too
     var menuPill = e.target.closest && e.target.closest('[data-pill-menu]');
     if (menuPill) {
       _epToggleMenu(menuPill);
@@ -6896,6 +7235,8 @@ function bindStaticEventListeners() {
   if (expandedPills) expandedPills.addEventListener('click', onPillHostClick);
   var expandedPillsOther = $('expanded-pills-other');
   if (expandedPillsOther) expandedPillsOther.addEventListener('click', onPillHostClick);
+  var headerRename = $('expanded-header-rename');
+  if (headerRename) headerRename.addEventListener('click', onPillHostClick);
 
   // Expanded-header pill dropdown — delegated: Other Sessions folder rows open
   // their submenu; session items switch session (shared with the submenu)
@@ -6925,7 +7266,7 @@ function bindStaticEventListeners() {
 
   // Capture the identity at pointer-down on the static hosts. This guards
   // against a poll-driven DOM replacement/reorder changing the click target.
-  [expandedPills, expandedPillsOther, expandedPillMenu, expandedPillSubmenu].forEach(function(host) {
+  [expandedPills, expandedPillsOther, headerRename, expandedPillMenu, expandedPillSubmenu].forEach(function(host) {
     if (!host) return;
     host.addEventListener('pointerdown', _epRecordPointerDown);
     host.addEventListener('pointercancel', function() { _epPointerIdentity = null; });
@@ -7090,6 +7431,7 @@ function bindStaticEventListeners() {
   if (newSessionFab) on(newSessionFab, 'click', showFabSessionInput);
   on($('sidebar-toggle-btn'), 'click', toggleSidebar);
   on($('sidebar-collapse-btn'), 'click', toggleSidebar);
+  on($('sidebar-pin-btn'), 'click', toggleSidebarPin);
   bindSidebarClickAway();
   document.addEventListener('keydown', handleGlobalKeydown);
   on($('session-pill'), 'click', openBottomSheet);
@@ -7171,14 +7513,17 @@ function bindStaticEventListeners() {
   on($('setting-auto-views-enabled'), 'change', function() {
     var el = $('setting-auto-views-enabled');
     if (!el) return;
-    patchServerSetting('autoViewsEnabled', el.checked);
+    // The strip and the sidebar read the cached setting, updated once this resolves
+    patchServerSetting('autoViewsEnabled', el.checked).then(function() {
+      renderExpandedHeaderPills();
+      renderSidebar(_currentSessions, _viewingSession, _viewingRemoteId);
+    });
     // Re-synthesize immediately so pills/dropdowns reflect the toggle without
     // waiting for the next poll; a disabled active auto-view falls back to 'all'.
     _autoViews = buildAutoViews(_currentSessions || [], Object.assign({}, _serverSettings, { autoViewsEnabled: el.checked }));
     var resolved = _resolveActiveView(_activeView, (_serverSettings && _serverSettings.views) || [], _autoViews);
     if (resolved !== _activeView) switchView(resolved);
     renderViewPills();
-    renderExpandedHeaderPills();
   });
 
 
@@ -7419,6 +7764,7 @@ window.addEventListener('resize', function () {
     // Below 600px the strip is display:none — a menu left open would point at
     // a trigger that is no longer rendered
     if (window.innerWidth && window.innerWidth < 600) _epCloseMenu();
+    _syncSidebarPinToWidth();
     renderExpandedHeaderPills();
   });
 });
@@ -7548,6 +7894,11 @@ if (typeof module !== 'undefined' && module.exports) {
     _validateSessionNameClient,
     _applyRenameToLocalSettings,
     _openRenameSessionInput,
+    _applySessionRename,
+    _epSessionPillHTML,
+    _epMeasureWidth,
+    _epHandleRenameClick,
+    _epRecordPointerDown,
     // Kill session
     killSession,
     // Manage View panel
@@ -7566,6 +7917,11 @@ if (typeof module !== 'undefined' && module.exports) {
     closeViewDropdown,
     showNewViewInput,
     switchView,
+    // Sidebar folders + pin
+    buildSidebarItems,
+    toggleSidebarPin,
+    _setSidebarPinned,
+    _syncSidebarPinToWidth,
     // Sidebar view dropdown
     renderSidebarViewDropdown,
     toggleSidebarViewDropdown,

@@ -66,6 +66,8 @@
         <input type="text" class="session-search__input hidden" placeholder="Search sessions&#8230;" aria-label="Search sessions" autocomplete="off" spellcheck="false" />
       </div>
       <span id="expanded-session-name" class="expanded-session-name"></span>
+      <!-- Phones only (the pill strip is hidden there); filled by app.js -->
+      <span id="expanded-header-rename" class="expanded-header-rename"></span>
       <!-- Strip + Other Sessions host: Other Sessions sits OUTSIDE the scrolling
            strip so no layout can push it off-screen (#24) -->
       <div id="expanded-pills-wrap" class="expanded-pills-wrap">
@@ -85,6 +87,10 @@
             </button>
             <div id="sidebar-view-dropdown-menu" class="view-dropdown__menu hidden" role="menu" aria-label="Switch view"></div>
           </div>
+          <!-- The name stays the same in both states; aria-pressed carries the state -->
+          <button id="sidebar-pin-btn" class="sidebar-pin-btn" aria-pressed="false" aria-label="Pin session list open" title="Pin session list open">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M5 1.5h6v1.2l-1 .8v3.6l2.2 2v1.4H8.7V15L8 15.8 7.3 15v-4.5H3.8V9.1l2.2-2V3.5l-1-.8z"/></svg>
+          </button>
           <button id="sidebar-collapse-btn" class="sidebar-collapse-btn" aria-label="Collapse session list">&#8249;</button>
         </div>
         <div id="sidebar-list" class="sidebar-list"></div>

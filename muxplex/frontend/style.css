@@ -532,6 +532,7 @@ body {
   gap: 6px;
   touch-action: pan-y;          /* tell browser vertical panning is allowed on mobile */
   overscroll-behavior: contain; /* prevent scroll chaining to non-scrollable parent */
+  overflow-anchor: none;        /* app.js _keepSidebarPlace() does this; Safari lacks it */
 }
 
 .sidebar-collapse-btn {
@@ -546,6 +547,47 @@ body {
 
 .sidebar-collapse-btn:hover {
   color: var(--text);
+}
+
+/* Pin (#33). Not offered below 600px, where list and terminal don't fit side
+   by side (MOBILE_THRESHOLD in app.js). */
+.sidebar-pin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  position: relative;
+  width: 26px;
+  height: 24px;
+  padding: 0;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.sidebar-pin-btn svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.2;
+  transform: rotate(45deg);
+}
+
+.sidebar-pin-btn:hover,
+.sidebar-pin-btn:focus-visible {
+  color: var(--text);
+}
+
+.sidebar-pin-btn[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-dim);
+}
+
+.sidebar-pin-btn[aria-pressed="true"] svg {
+  fill: currentColor;
+  transform: none;
 }
 
 .sidebar-toggle-btn {
@@ -1647,6 +1689,16 @@ body {
   z-index: 200;
 }
 
+/* Rename opened from the terminal header: app.js sets top/left under the header */
+.fab-input-overlay--header {
+  bottom: auto;
+  right: auto;
+}
+
+.fab-input-overlay--header .new-session-input {
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+}
+
 /* ============================================================
    View dropdown — header view selector
    ============================================================ */
@@ -1955,7 +2007,30 @@ body {
   text-transform: uppercase;
   letter-spacing: 0.08em;
   color: var(--text-dim);
+  margin: 0;
   padding: 8px 12px 4px;
+}
+
+/* Project folder heading (#34). The rule above it separates it from the group
+   before; the first heading in the list, or under a device, has none. */
+.sidebar-folder-header {
+  flex-shrink: 0;
+  margin: 6px 0 0;
+  padding: 8px 4px 0;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-folder-header:first-child,
+.sidebar-device-header + .sidebar-folder-header {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
 }
 
 /* ============================================================
@@ -2259,6 +2334,7 @@ body {
   .expanded-pills,
   .expanded-pills-wrap { display: none; }
   .expanded-header--pills .expanded-session-name { display: block; }
+  .sidebar-pin-btn { display: none; }
 }
 
 .nav-pill {
@@ -2285,6 +2361,87 @@ body {
   border-color: var(--accent);
   color: var(--text);
   background: var(--bg-surface);
+}
+
+.nav-pill__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Session pill with its Rename (✎) button (#32): two buttons, one outline */
+.nav-pill-group {
+  display: inline-flex;
+  align-items: stretch;
+  flex-shrink: 0;
+}
+
+.nav-pill-group .nav-pill {
+  border-right: none;
+  border-radius: 999px 0 0 999px;
+  padding-right: 6px;
+}
+
+.nav-pill__rename {
+  flex-shrink: 0;
+  padding: 0 9px 0 5px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-left: none;
+  border-radius: 0 999px 999px 0;
+  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.nav-pill-group:hover .nav-pill,
+.nav-pill-group:hover .nav-pill__rename {
+  border-color: var(--accent);
+}
+
+.nav-pill__rename:hover,
+.nav-pill__rename:focus-visible {
+  color: var(--text);
+  background: var(--bg-surface);
+}
+
+.nav-pill-group--current .nav-pill__rename {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--bg);
+}
+
+.nav-pill-group--current .nav-pill__rename:hover,
+.nav-pill-group--current .nav-pill__rename:focus-visible {
+  background: var(--bg-surface);
+  color: var(--accent);
+}
+
+/* Phone header: ✎ beside the session name, where the pill strip is hidden */
+.expanded-header-rename {
+  display: none;
+}
+
+.expanded-rename-btn {
+  position: relative;
+}
+
+@media (max-width: 599px) {
+  .expanded-header-rename { display: block; }
+  /* 32px button, 44px target (the inset is measured from inside the 1px border) */
+  .expanded-rename-btn::after { content: ""; position: absolute; inset: -7px; }
+}
+
+/* Touch: 44px-wide targets, as tall as the 44px header allows */
+@media (pointer: coarse) {
+  .nav-pill,
+  .nav-pill__rename { min-height: 36px; }
+  .nav-pill__rename,
+  .ep-menu-row__rename { min-width: 44px; }
+  .sidebar-pin-btn::after { content: ""; position: absolute; inset: -10px -9px; }
+  /* Under 16px, iOS zooms into a field when it is tapped */
+  .fab-input-overlay .new-session-input { font-size: 16px; }
 }
 
 /* Current session — distinctly filled; not a navigation target */
@@ -2751,6 +2908,17 @@ body {
 
   .sidebar-collapse-btn {
     display: none;
+  }
+
+  /* Pinned: beside the terminal, not over it. app.js only sets this class from
+     600px up. Being back in the flex row is what makes the terminal narrower. */
+  .session-sidebar.sidebar--pinned {
+    position: static;
+    height: auto;
+    width: 200px;
+    min-width: 200px;
+    box-shadow: none;
+    z-index: auto;
   }
 
   /* Mobile FAB: show on mobile, hide header + button */
